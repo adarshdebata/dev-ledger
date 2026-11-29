@@ -1,0 +1,359 @@
+---
+title: "You Typed docker run. What Actually Started?"
+subtitle: "Not a VM and not a mini server: one ordinary process, started by a chain of programs you never call yourself. We logged every API call behind docker run, and timed docker stop."
+date: 2026-11-30
+series: 3
+roadmap: [41, 43, 44]
+tags: [docker, containers, linux, debugging]
+author: adarshdebata
+thumb: run
+summary: "docker run is a client sending six HTTP requests to a daemon: create, which fails with 404 when the image is missing, then pull, create again, attach, wait and start. The daemon hands the start to containerd, a shim and runc, which builds the container and starts your command as PID 1, then exits. A container lives exactly as long as that process, which is why some exit at once and why docker stop can hang and end in exit code 137."
+---
+
+**You use it every day. But do you actually know what happens underneath?** Last week ended with [the copies a CDN keeps](/posts/why-users-see-the-old-version/), and Docker kept showing up in the background: [the app listening on the wrong address](/posts/127-0-0-1-vs-0-0-0-0/), `node_modules` copied into an image, a proxy holding a stale container address. This week it gets a series of its own, starting with the command everyone types first.
+
+You run `docker run nginx`, a long hexadecimal string appears, and a web server is answering on your laptop. Something started. A virtual machine? A tiny Linux? A sandbox? And why does the next container you start vanish the second it begins, without an error?
+
+## What you see
+
+The first time you run an image, Docker fetches it. This is the real output from our laptop:
+
+```text title="docker run -d --name web -p 18080:80 nginx (real output, shortened)"
+Unable to find image 'nginx:latest' locally
+latest: Pulling from library/nginx
+0e963785aec6: Pulling fs layer
+cf84a1d9ec18: Pulling fs layer
+96b93a1524c5: Pulling fs layer
+…
+49964ceee462: Download complete
+93dea5ffef3a: Download complete
+40748add9f4f: Pull complete
+7863f34d5b18: Pull complete
+…
+Digest: sha256:6a3df739b6312289e87d70947d900669c1b3087474ece5814b9c01bbf2e6dde3
+Status: Downloaded newer image for nginx:latest
+dafb172e1f2a04c6941142cad4e78174f812ddbf289994eb2123661b3d25db2a
+```
+
+Then the everyday puzzles:
+
+- **A container that won't stay up.** `docker run alpine` returns at once, and `docker ps -a` says `Exited (0) 2 seconds ago`. No error anywhere.
+- **`docker stop` that hangs**, then finishes, and `docker inspect` reports exit code `137`.
+- **Exit codes you didn't write**: `125`, `126`, `127`, each with a long message starting `docker: Error response from daemon`.
+
+<Predict
+  question="Pulling nginx printed nine IDs: seven 'Pulling fs layer' lines, plus two IDs that only say 'Download complete'. What were those two?"
+  options={[
+    "Layers that were already on the laptop",
+    "The image's SBOM and its build provenance, not files of the container at all",
+    "A second copy of the base image",
+    "Retries of failed downloads",
+  ]}
+  answer={1}
+>
+**Not layers at all.** We asked the registry what each digest was. `93dea5ffef3a` is a 2.8 MB SPDX document listing every package inside the image, its <Term id="sbom">SBOM</Term>. `49964ceee462` is a 35 KB record of how and from which commit the image was built. Docker's newer image store pulls these attestations along with the layers. The container's files came from the other seven, and five of those seven were almost empty.
+</Predict>
+
+## What's underneath
+
+### The docker command is only a client
+
+The program you type isn't the program that runs containers. `docker version` says so in its first lines:
+
+```text title="docker version (real output, shortened)"
+Client:
+ Version:           29.8.2
+ API version:       1.56
+ OS/Arch:           windows/amd64
+ Context:           desktop-linux
+Server: Docker Desktop 4.94.0 (241994)
+ Engine:
+  Version:          29.8.2
+  OS/Arch:          linux/amd64
+ containerd:
+  Version:          v2.3.6
+ runc:
+  Version:          1.5.1
+ docker-init:
+  Version:          0.19.0
+```
+
+The client is a Windows program; the server is a Linux one, inside the virtual machine Docker Desktop runs for you. The server side lists four programs, and every one of them takes part in `docker run`. The <Term id="docker-daemon">Docker daemon</Term> (dockerd) receives requests over an HTTP API: through a Unix socket, `/var/run/docker.sock`, on Linux, or a named pipe on Windows. Anything that can send HTTP to that socket can run containers. That's what Docker Compose, IDE plugins and CI tools do, and it's why access to the socket is as good as root on the host.
+
+### The six requests behind one docker run
+
+We put a logging proxy in front of the socket and ran `docker run --rm busybox echo hello from busybox` with busybox not yet downloaded. Every request the CLI sent, with the daemon's answer:
+
+```text title="Engine API calls for one docker run (real capture)"
+POST /v1.56/containers/create                       → 404 Not Found
+     {"message":"No such image: busybox:latest"}
+POST /v1.56/images/create?fromImage=docker.io%2Flibrary%2Fbusybox&tag=latest  → 200 OK
+POST /v1.56/containers/create                       → 201 Created
+POST /v1.56/containers/8e5ddfcef2de…/attach?stderr=1&stdout=1&stream=1        → 101 UPGRADED
+POST /v1.56/containers/8e5ddfcef2de…/wait?condition=removed                   → 200 OK
+POST /v1.56/containers/8e5ddfcef2de…/start          → 204 No Content
+```
+
+Read it top to bottom and `docker run` falls apart into separate commands:
+
+1. **Create.** The CLI asks for a container straight away. The daemon has no busybox image, so the answer is 404. Pulling isn't part of creating; it's the client's fallback.
+2. **Pull** (`images/create`): the same thing `docker pull` does.
+3. **Create again**, now successfully. The container exists, but nothing runs. `docker create` stops here, and `docker ps -a` shows the state as `Created`.
+4. **Attach** to the container's output *before* starting it, so the first line can't be missed. The connection is upgraded from HTTP into a raw stream (status 101).
+5. **Wait**, because of `--rm`: tell me when it's been removed.
+6. **Start.** 204, no body. Your command is running.
+
+Press **Next** to replay it, and switch to the other two scenarios at the top:
+
+<RunFlow />
+
+### What the pull downloads
+
+An image isn't one file. A tag like `nginx:latest` points to an **index**: one entry per platform. nginx's index lists eight (amd64, arm/v5, arm/v7, arm64, 386, ppc64le, riscv64, s390x), each paired with an attestation manifest. Docker picks the entry for your machine, then fetches that **manifest**, which lists a small config file and the layers, each named by its <Term id="digest">digest</Term>:
+
+| What | Digest | Compressed size |
+| --- | --- | --- |
+| Config: command, environment, ports, stop signal | `f603a61590af…` | 9,095 bytes |
+| Layer: Debian trixie-slim, the base | `40748add9f4f…` | 29.84 MB |
+| Layer: nginx and its packages | `7863f34d5b18…` | 34.05 MB |
+| Five layers: scripts and config files | `9c2c223cd436…` and others | a few kB each |
+| Attestations: SBOM and provenance | `93dea5ffef3a…`, `49964ceee462…` | 2.83 MB, 35 KB |
+
+Every blob is checked against its digest after download, the same idea as npm's [integrity hashes](/posts/you-ran-npm-install/). Layers already on the machine are skipped. That's why the second image built on the same Debian base downloads less.
+
+A tag is a name that can move; a digest can't. `latest` is just the tag that's used when you don't give one. It doesn't mean newest, and `docker run` doesn't check for a newer one: if an image with that name is already on the machine, it's used as it is. To get a fresh one, run `docker pull` or `docker run --pull always`; to get an exact one, use the digest: `nginx@sha256:6a3df739…`.
+
+### Image versus container
+
+A <Term id="container-image">container image</Term> is a read-only stack of <Term id="image-layer">layers</Term> plus a config. nginx's config says, among other things:
+
+```text title="docker image inspect nginx (real values)"
+Cmd         ["nginx","-g","daemon off;"]
+Entrypoint  ["/docker-entrypoint.sh"]
+StopSignal  SIGQUIT
+ExposedPorts {"80/tcp":{}}
+```
+
+A <Term id="container">container</Term> is that image plus three things of its own: an empty writable layer on top, its own settings (name, published ports, environment, limits), and, once started, a process. One image can back a hundred containers; they share the read-only layers and each writes only to its own top layer.
+
+| | Image | Container |
+| --- | --- | --- |
+| Is it running? | Never | When it has a process |
+| Can it change? | No: a change is a new image with a new digest | Yes, in its own writable layer |
+| Made by | `docker build`, `docker pull` | `docker create`, `docker run` |
+| Removed with | `docker rmi` | `docker rm` |
+
+### Who actually starts your process
+
+dockerd doesn't start processes itself. It asks **containerd**, which starts a small **shim** for this container, which runs **runc**. runc does the real work: it creates the container's [namespaces and cgroup](/posts/a-container-isnt-a-small-vm/), mounts the layers as one filesystem, sets the hostname, and starts your command. Then runc exits.
+
+We looked at the process table of Docker Desktop's VM while nginx was running:
+
+```text title="ps in the Docker Desktop VM (real output, shortened)"
+  PID  PPID USER  COMMAND
+   87    21 root  /usr/bin/containerd --config /etc/containerd/containerd.toml
+  112    21 root  /usr/local/bin/dockerd --config-file /run/config/docker/daemon.json
+  470     1 root  /usr/bin/containerd-shim-runc-v2 -namespace moby -id dafb172e1f2a… -address /run/containerd/containerd.sock
+  494   470 root  nginx: master process nginx -g daemon off;
+  537   494 101   nginx: worker process
+  538   494 101   nginx: worker process
+  …   (eight workers in all)
+```
+
+There's no runc in the list, and nginx's parent isn't dockerd: it's the shim, PID 470. That design is deliberate. The shim keeps the container's input and output open and collects its exit code, so containerd can restart without taking your containers down with it.
+
+And nginx is just a process. Inside the container, the same nginx is PID 1, the hostname is `dafb172e1f2a` (the container ID), and `/proc` shows nothing but nginx and its workers. From the VM, it's PID 494 among everything else. `docker top web` even listed the workers as user `statd`, because uid 101 is `nginx` in the container's `/etc/passwd` and `statd` in the VM's. The kernel only knows the number. Hold on to that; the [next post](/posts/a-container-isnt-a-small-vm/) is about exactly what a container does and doesn't separate.
+
+### A container lives as long as PID 1
+
+The first process in a container, <Term id="pid-1">PID 1</Term>, is the container. When it exits, the container stops, whatever else was running. That explains the container that won't stay up:
+
+```text title="docker run, then docker ps -a (real output)"
+$ docker run --name quick2 alpine
+$ docker ps -a
+NAMES     COMMAND        STATUS
+quick2    "/bin/sh"      Exited (0) 2 seconds ago
+```
+
+alpine's default command is a shell. A shell reads commands from its input; without `-i` and `-t` it has none, reads end-of-input and exits with 0. Nothing failed. `docker run -it alpine` gives it a terminal, and a server image runs its process in the foreground: that `daemon off;` in nginx's config is there because nginx would otherwise fork into the background, leaving PID 1 nothing to do.
+
+### docker stop, and why it hangs
+
+`docker stop` sends <Term id="sigterm">SIGTERM</Term>, waits, then sends SIGKILL. The wait is the grace period. Docker documents its default as 10 seconds for Linux containers; since Engine 29.7 it's a daemon setting, `default-stop-timeout`. On the Docker Desktop install we tested, the daemon's own event log showed SIGKILL 3.06 seconds after SIGTERM. So treat the grace period as a setting of whatever runs your container, not a constant. Kubernetes, for comparison, defaults to 30 seconds.
+
+What matters is what PID 1 does with SIGTERM. The kernel never applies a signal's default action to a namespace's first process: a signal it hasn't installed a handler for is simply ignored. We proved it from inside: `sh -c 'kill -SEGV $$'` as PID 1 exited 0, untouched. Node.js installs no SIGTERM handler unless you add one, so a Node server as PID 1 ignores `docker stop` until SIGKILL arrives. We timed five ways of starting the same server, using the daemon's event timestamps:
+
+| Started as | PID 1 is | Stop took | Exit code |
+| --- | --- | --- | --- |
+| `CMD ["node", "server.js"]` | node | the full grace period | 137 (SIGKILL) |
+| `CMD node server.js` (shell form) | node (Alpine's shell replaced itself) | the full grace period | 137 |
+| `CMD ["npm", "start"]` | npm, with node as its child | 1.23 s | 1, with `npm error signal SIGTERM` in the log |
+| `CMD ["node", "server.js"]` with a SIGTERM handler | node | 0.83 s | 0 |
+| `docker run --init` | docker-init (tini) | 0.76 s | 143 (SIGTERM) |
+
+Two surprises. The shell form didn't add a shell: BusyBox's `sh` replaced itself with node, so the advice "never use the shell form" isn't the real issue here; PID 1 without a handler is. And `npm start` stopped quickly, but npm forwarded the signal, reported the child's death as an error and exited 1, which looks like a crash in every log. The fix is small:
+
+```js title="server.js"
+const server = app.listen(3000);
+process.on("SIGTERM", () => server.close(() => process.exit(0)));
+```
+
+nginx gets this right through its image config: `StopSignal SIGQUIT`, nginx's own graceful-shutdown signal. It stopped in 0.6 seconds with exit code 0.
+
+<Callout type="story" title="Think of it like this">
+The image is a script and a box of props, printed and sealed. A container is one performance: a stage, the props, and space for whatever the actors scribble on the set. PID 1 is the lead actor. When the lead walks off, the show is over, however many extras are still on stage. And `docker stop` is the stage manager saying "please wrap up"; a lead who never listens gets the curtain dropped on them.
+</Callout>
+
+## What breaks
+
+| What you see | What's really happening | Fix |
+| --- | --- | --- |
+| `Exited (0)` a second after start | PID 1 finished its job: a shell with no input, or a server that forked into the background | `-it` for shells; run servers in the foreground |
+| `docker stop` hangs, then exit `137` | PID 1 ignored SIGTERM and was killed when the grace period ran out | Handle SIGTERM, or `docker run --init` |
+| Exit `127`: `exec: "nosuchcmd": executable file not found in $PATH` | The command doesn't exist in the image | Check the image's `Cmd`/`Entrypoint` and its `PATH` |
+| Exit `126`: `exec: "/etc/passwd": permission denied` | The file exists but can't be executed | Mark it executable in the image, or fix the path |
+| Exit `125`: `Bind for 0.0.0.0:18080 failed: port is already allocated` | Docker itself failed before your command started | Free the port, or publish a different one |
+| `pull access denied for …, repository does not exist or may require 'docker login'` | A typo in the image name, or a private image | Check the name; log in to the registry |
+| `failed to resolve reference "docker.io/library/nginx:nosuchtag": … not found` | The tag doesn't exist | List the tags on the registry |
+| A colleague's `nginx:latest` behaves differently from yours | Same tag, different digests pulled weeks apart | Pin by digest; `docker image ls --digests` |
+
+Exit codes above 128 mean "killed by signal number minus 128": 137 is SIGKILL, 143 is SIGTERM, 139 is SIGSEGV. 125 means Docker failed, 126 and 127 mean your command couldn't start.
+
+## Field notes: when a container won't run
+
+<Steps>
+<Step title="Read the exit code and the state">
+`docker ps -a`, then `docker inspect <name> --format '{{.State.ExitCode}} {{.State.OOMKilled}} {{.State.Error}}'`. The code alone narrows it to "Docker failed" (125), "command couldn't start" (126, 127), "the app exited" (0, 1…) or "killed" (137, 143).
+</Step>
+<Step title="Read the logs, including the stopped container's">
+`docker logs <name>` works on stopped containers too, until they're removed. With `--rm`, the evidence goes with the container, so drop `--rm` while you debug.
+</Step>
+<Step title="Check what the image will actually run">
+`docker image inspect <image> --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}}'`. The command is ENTRYPOINT plus CMD; arguments after the image name in `docker run` replace CMD, not ENTRYPOINT.
+</Step>
+<Step title="Get a shell inside the same image">
+`docker run -it --rm --entrypoint sh <image>` starts the image with a shell instead of its command. Check that files, paths and permissions are what you expect. (Distroless images have no shell; the [image-size post](/posts/why-your-docker-image-is-1gb/) covers what to do instead.)
+</Step>
+<Step title="Watch the daemon's event log">
+`docker events --filter container=<name>` shows create, start, kill with the signal number, die with the exit code, and oom when memory ran out. It's how we measured the stop timings above: SIGTERM at +0 s, SIGKILL at +3.06 s.
+</Step>
+<Step title="Test your shutdown on purpose">
+Start the container, run `docker stop`, and check the exit code. 0 or 143 is a clean stop. 137 means your app never heard SIGTERM, and in production that means dropped requests on every deploy.
+</Step>
+</Steps>
+
+## What developers often get wrong
+
+**"docker run starts a small virtual machine."** It starts an ordinary process with its own view of the machine. On a Mac or Windows laptop there is a VM, but it's one VM for all your containers, run by Docker Desktop.
+
+**"An image is a container that isn't running."** An image never runs. A container is an image plus a writable layer, settings and a process.
+
+**"latest means the newest version."** It's the default tag name, nothing more, and `docker run` won't fetch a newer one if any `latest` is already on the machine.
+
+**"docker run always pulls."** Only when the image is missing: the create call fails with 404 first. Use `--pull always` to check every time.
+
+**"docker stop takes long because the app is shutting down."** Usually the app ignored SIGTERM and Docker waited out the grace period. A clean stop takes well under a second.
+
+**"Never use the shell form, it breaks signals."** In our Alpine image, the shell replaced itself with node, and the result was identical to the exec form. The real problem is a PID 1 with no SIGTERM handler; the exec form is still the clearer choice.
+
+## Summary
+
+<FiveQuestions
+  problem="Running software with exactly the files, libraries and settings it was tested with, on any machine, without installing it there, and starting it in a second instead of booting a machine."
+  sees="Pull progress with layer IDs and a digest, a container ID, containers that exit at once with Exited (0), docker stop that hangs and ends in 137, and exit codes 125, 126 and 127."
+  underneath="The CLI sends HTTP requests to dockerd: create (404 if the image is missing), pull, create, attach, wait, start. The pull fetches an index, a manifest, a config and layers, each checked by digest. dockerd asks containerd, which starts a shim, which runs runc; runc builds the namespaces, cgroup and filesystem, starts your command as PID 1 and exits. The container lives as long as PID 1."
+  breaks="Commands that finish or fork into the background, PID 1 ignoring SIGTERM until SIGKILL, missing or non-executable commands, ports already allocated, mistyped or private images, and tags that point to different digests on different machines."
+  misconception="That a container is a small VM, that an image runs, that latest means newest, that docker run always pulls, that a slow docker stop is a slow shutdown, and that the shell form is the root of signal problems."
+/>
+
+## Test yourself
+
+<Quiz
+  questions={[
+    {
+      q: "What does the docker CLI do when you run a container?",
+      options: ["It starts the container process itself", "It sends HTTP API requests to the Docker daemon", "It boots a VM", "It runs runc directly"],
+      answer: 1,
+      why: "The CLI is a client. We captured six API calls to dockerd for one docker run.",
+    },
+    {
+      q: "With busybox not yet downloaded, what's the first API call docker run makes, and what comes back?",
+      options: ["A pull, which returns 200", "containers/create, which returns 404 No such image", "containers/start, which returns 204", "An error: docker run never pulls"],
+      answer: 1,
+      why: "The CLI tries to create first. Only after the 404 does it pull, then create again.",
+    },
+    {
+      q: "Which process is the parent of your container's main process?",
+      options: ["dockerd", "runc", "containerd-shim-runc-v2", "The docker CLI"],
+      answer: 2,
+      why: "runc starts the process and exits; the shim stays as its parent, so containerd can restart without killing containers.",
+    },
+    {
+      q: "`docker run alpine` exits immediately with code 0. Why?",
+      options: ["The image is broken", "Its command, /bin/sh, found no input and finished successfully", "Docker killed it", "It ran out of memory"],
+      answer: 1,
+      why: "A container lives as long as PID 1. A shell without -i/-t reads end-of-input and exits 0.",
+    },
+    {
+      q: "A Node server with no SIGTERM handler is stopped with docker stop. What happens?",
+      options: ["It exits at once with 143", "PID 1 ignores SIGTERM, and SIGKILL ends it after the grace period: exit 137", "It keeps running forever", "Docker restarts it"],
+      answer: 1,
+      why: "The kernel doesn't apply default signal actions to PID 1. Only SIGKILL, after the grace period, stops it.",
+    },
+    {
+      q: "What does exit code 127 tell you?",
+      options: ["Killed by SIGKILL", "The command wasn't found in the image", "Out of memory", "Port already in use"],
+      answer: 1,
+      why: "127 is 'command not found'. 125 is Docker itself failing, 126 is 'found but not executable', 137 is SIGKILL.",
+    },
+    {
+      q: "Two teammates both run nginx:latest and see different behaviour. What's the likely cause?",
+      options: ["latest is always the same image", "They pulled at different times, so the same tag points to different digests on their machines", "Docker caches randomly", "Their CLIs differ"],
+      answer: 1,
+      why: "A tag can move; docker run uses whatever local image has that name. Compare `docker image ls --digests`.",
+    },
+    {
+      q: "Of the nine IDs printed while pulling nginx, what were the two that only said 'Download complete'?",
+      options: ["Cached layers", "The image's SBOM and build provenance", "Two copies of the config", "Failed downloads"],
+      answer: 1,
+      why: "They're attestations, a 2.8 MB SPDX package list and a 35 KB provenance record, pulled alongside the seven layers.",
+    },
+  ]}
+/>
+
+## Interview questions you should be able to answer
+
+<Interview>
+<Question q="Walk me through what happens when you run docker run nginx.">
+The CLI sends HTTP requests to dockerd over its socket. It calls containers/create; if the image is missing, that returns 404 and the CLI calls images/create to pull. The daemon resolves the tag to an index, picks the manifest for the platform, and downloads the config and each missing layer, verifying digests. The create call is retried and succeeds, which sets up the container's config and writable layer. The CLI attaches to output if needed, then calls start. dockerd asks containerd to start the task; containerd launches a shim, which runs runc. runc creates namespaces and a cgroup, mounts the layered filesystem, and execs ENTRYPOINT plus CMD as PID 1, then exits, leaving the shim as the parent.
+</Question>
+<Question q="What's the difference between an image and a container?">
+An image is an immutable set of layers plus a config (command, environment, user, ports, stop signal), identified by digests. A container is an instance of an image: a writable layer on top, its own runtime settings such as name, ports, mounts and limits, and, while running, a process tree. Many containers can share one image's read-only layers; changes go only to each container's own layer.
+</Question>
+<Question q="Why might docker stop take a long time, and how do you fix it?">
+docker stop sends the image's stop signal, SIGTERM by default, then SIGKILL after the grace period. If PID 1 doesn't handle SIGTERM, it ignores it, because the kernel doesn't apply default actions to a PID namespace's init. The container is then killed with exit code 137. Fix it by handling SIGTERM in the app and shutting down gracefully, by running a small init with --init that forwards signals, or by using an exec-form CMD so the app, not a wrapper, receives the signal. Also check the platform's grace period: Docker documents 10 seconds, Kubernetes defaults to 30.
+</Question>
+<Question q="What do container exit codes 125, 126, 127, 137 and 143 mean?">
+125: the docker command itself failed, before the container started, such as a bad flag or a port already allocated. 126: the command was found but couldn't be executed. 127: the command wasn't found. Above 128 means killed by a signal: 137 is 128 + 9 (SIGKILL: an OOM kill, docker kill, or the end of the stop grace period), 143 is 128 + 15 (SIGTERM).
+</Question>
+<Question q="Why does a container exit immediately after docker run?">
+Because its main process ended: a container lives exactly as long as PID 1. Typical causes are a shell with no terminal or input, a command that's a one-off task, a server that daemonizes into the background, or a crash at startup. Check docker ps -a for the exit code and docker logs for output, then run the image interactively with an overridden entrypoint to investigate.
+</Question>
+<Question q="What are containerd, the shim and runc, and why are there so many layers?">
+runc is the low-level OCI runtime: it creates namespaces and cgroups and execs the process, then exits. containerd manages images, snapshots and container lifecycles for dockerd and other clients like Kubernetes. The per-container shim sits between them: it holds the container's stdio, reaps the process and reports its exit status, so containerd can be restarted or upgraded without killing running containers. dockerd adds the Docker API, networking, volumes and builds on top.
+</Question>
+</Interview>
+
+## What's next
+
+You've seen that a container is a process with its own hostname, its own PID 1 and its own filesystem, and that the VM's process table lists it like any other program. So what is it separated from, exactly, and what isn't it? Next: **[A Container Isn't a Small VM. So What Is It?](/posts/a-container-isnt-a-small-vm/)**, where we look at the namespaces and cgroups runc just set up, and kill a container on purpose by running it out of memory.
+
+### Sources and further reading
+
+- Docker docs: [docker container run](https://docs.docker.com/reference/cli/docker/container/run/) and [docker container stop](https://docs.docker.com/reference/cli/docker/container/stop/), including the default timeout
+- Docker docs: [dockerd reference](https://docs.docker.com/reference/cli/dockerd/), for `--default-stop-timeout`
+- Docker Engine API: [API reference](https://docs.docker.com/reference/api/engine/)
+- Docker docs: [Image attestations](https://docs.docker.com/build/metadata/attestations/) (SBOM and provenance)
+- OCI: [Image index](https://github.com/opencontainers/image-spec/blob/main/image-index.md) and [image manifest](https://github.com/opencontainers/image-spec/blob/main/manifest.md) specifications
+- containerd: [Runtime v2 and shims](https://github.com/containerd/containerd/blob/main/core/runtime/v2/README.md)
+- Linux man pages: [pid_namespaces(7)](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html), on how the init process of a namespace treats signals
