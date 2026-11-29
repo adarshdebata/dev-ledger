@@ -1,0 +1,322 @@
+---
+title: "docker compose up Said Started. Why Is Your App Still Failing?"
+subtitle: "Compose printed Started, then Healthy, and exited 0, while our app died with ECONNREFUSED. We timed Postgres's startup to the tenth of a second and found the healthcheck everyone copies passing 5.3 seconds too early."
+date: 2026-11-30
+series: 3
+roadmap: [53]
+tags: [docker, compose, databases, debugging]
+author: adarshdebata
+thumb: compose
+summary: "docker compose up creates a network, volumes and containers named after the project, and reports Started when each container's process starts, not when the app inside is ready. Our Postgres needed 13.3 seconds to accept TCP connections, and the app, started 1.3 seconds after it, died with ECONNREFUSED. depends_on alone only orders the starts. A healthcheck with condition: service_healthy waits, but the common pg_isready -U postgres asks Postgres's temporary init server over a Unix socket and passed 5.3 seconds before TCP opened. Checking over TCP fixed it; a restart policy only hid it."
+---
+
+**You use it every day. But do you actually know what happens underneath?** This week we've taken a container apart: [what docker run starts](/posts/you-typed-docker-run/), [what isolates it](/posts/a-container-isnt-a-small-vm/), [how it's built](/posts/why-docker-rebuilt-everything/) and [how big it is](/posts/why-your-docker-image-is-1gb/), [its network](/posts/containers-find-each-other-by-name/) and [its data](/posts/where-did-your-container-data-go/). Most of us never run one container on its own, though. We run `docker compose up`, and it starts the whole thing. Or says it did.
+
+## What you see
+
+A Postgres database and a small Node.js app that connects at startup. Real output:
+
+```text title="docker compose up -d (real output, shortened)"
+ Network shop_default Created
+ Volume shop_pgdata Created
+ Container shop-db-1 Created
+ Container shop-app-1 Created
+ Container shop-db-1 Started
+ Container shop-app-1 Started
+```
+
+Exit code 0. Then:
+
+```text title="a few seconds later (real output)"
+$ docker compose ps -a
+SERVICE   STATUS
+app       Exited (1) 17 seconds ago
+db        Up 20 seconds
+$ docker compose logs app
+app-1  | cannot reach the database: ECONNREFUSED connect ECONNREFUSED 172.18.0.2:5432
+```
+
+It works the second time you run `up`, because the database is already there. It fails on a fresh machine, in CI, and for every new teammate.
+
+<Predict
+  question="You add a healthcheck, pg_isready -U postgres, and make the app wait with condition: service_healthy. Fresh volume, docker compose up. What happens?"
+  options={[
+    "The app connects: it waited for healthy",
+    "The app fails with the same ECONNREFUSED: the check passed while Postgres was still initializing",
+    "Compose waits forever",
+    "Postgres refuses the healthcheck",
+  ]}
+  answer={1}
+>
+**Same ECONNREFUSED.** Compose waited for healthy, and db turned healthy 4.4 seconds after starting. But Postgres's first-start initialization runs a temporary server that listens only on a Unix socket, and `pg_isready` without `-h` asks exactly that socket. The real server, the one listening on TCP port 5432 where the app connects, came up at 9.7 seconds. Compose printed `Healthy`, then `Started`, and exited 0.
+</Predict>
+
+## What's underneath
+
+### What `docker compose up` creates
+
+Compose reads your file and turns it into the Docker objects you've met all week, named after a <Term id="compose-project">project</Term>. The project name defaults to the folder's name; ours was `shop`:
+
+| Object | Name | What it is |
+| --- | --- | --- |
+| Network | `shop_default` | A [user-defined bridge](/posts/containers-find-each-other-by-name/), so services find each other by name |
+| Volume | `shop_pgdata` | A [named volume](/posts/where-did-your-container-data-go/) for the database |
+| Containers | `shop-db-1`, `shop-app-1` | One per service replica, each labelled with the project and service |
+
+Run `up` again and Compose doesn't recreate anything that hasn't changed (`Container shop-db-1 Running`). It knows through labels it put on each container, including a hash of the service's configuration:
+
+```text title="labels on shop-app-1 (real output, shortened)"
+com.docker.compose.config-hash=1278e5e5c99c664417eeaa8cc0e2a0daa667fe85406fe787d7d2dff4728c1269
+com.docker.compose.depends_on=db:service_healthy:false
+com.docker.compose.project=shop
+com.docker.compose.service=app
+com.docker.compose.version=5.5.1
+```
+
+Change one environment variable on `app` and only `app` is replaced: `Container shop-app-1 Recreate`, `Recreated`, while `db` stays `Running`. `docker compose down` removes the containers and the network, and keeps the volume; `down -v` deletes the volume too (`Volume shop_pgdata Removed`), with your data in it.
+
+### "Started" means a process started
+
+Every `Started` in Compose's output means what it meant in [the first post](/posts/you-typed-docker-run/): the container's main process is running. It says nothing about whether the program inside can take connections. For Postgres on a fresh volume, that gap is long. Here is the first start, from the logs, timed from the moment the container started:
+
+| Time | What Postgres was doing |
+| --- | --- |
+| +0.0 s | Container started: the entrypoint script begins |
+| +7.3 s | `initdb` finishes creating the database files |
+| +7.4 s | A **temporary** server starts: `listening on Unix socket "/run/postgresql/.s.PGSQL.5432"` only |
+| +7.4 s | `database system is ready to accept connections` |
+| +7.7 s | The init scripts run: our schema, plus a 5-second `pg_sleep` standing in for loading real data |
+| +13.2 s | Temporary server stops: `PostgreSQL init process complete; ready for start up.` |
+| +13.3 s | The real server: `listening on IPv4 address "0.0.0.0", port 5432` |
+| +13.3 s | `database system is ready to accept connections`, again |
+
+The same "ready" line, twice, six seconds apart, and only the second one means TCP. The image starts the temporary server with TCP turned off on purpose, so nothing can connect while it's still being set up. On later starts, with an existing volume, Postgres skips all of this and is ready in a fraction of a second, which is why the bug only shows on fresh machines.
+
+### depends_on: order, not readiness
+
+<Term id="depends-on">depends_on</Term> in its short form says "start db before app". Compose did exactly that: db at +0.0 s, the app at +1.3 s, the connection refused at +3.2 s. Ten seconds before Postgres was listening.
+
+For readiness, Compose needs a signal, and that signal is a healthcheck:
+
+```yaml title="compose.yaml"
+services:
+  db:
+    image: postgres:18-alpine
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+  app:
+    depends_on:
+      db:
+        condition: service_healthy
+```
+
+A <Term id="container-healthcheck">healthcheck</Term> is a command Docker runs inside the container on a timer; exit code 0 marks it healthy. With `condition: service_healthy`, Compose holds the app until then. That's the snippet in countless tutorials, and on our fresh volume it failed the same way. Press **Next** to see why, then switch scenarios:
+
+<ComposeFlow />
+
+### The check passed because it asked the wrong door
+
+`pg_isready -U postgres` with no host connects through the Unix socket, and the temporary init server listens on that socket. So the check succeeded during initialization:
+
+```text title="the socket healthcheck run, from Docker's event log (real timings)"
++0.0s   db started
++4.0s   temporary server: listening on Unix socket, "ready to accept connections"
++4.4s   health_status: healthy          ← pg_isready: /run/postgresql:5432 - accepting connections
++4.9s   app started
++6.1s   app exited 1: ECONNREFUSED 172.18.0.2:5432
++9.7s   real server: listening on IPv4 address "0.0.0.0", port 5432
+```
+
+Healthy 5.3 seconds before TCP opened. The fix is to check the way the app connects, over TCP:
+
+```yaml title="compose.yaml"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d shop"]
+```
+
+The temporary server has no TCP listener, so this check fails until the real server is up. In our run, TCP opened at +12.2 s, db turned healthy, the app started at +12.9 s, and its first attempt printed `connected to db, 2 orders`. Same images, same order, one flag. A healthcheck is only as true as its command: make it test what your clients will use, whether that's a TCP port, an HTTP endpoint, or a real query.
+
+### Healthcheck timing
+
+Docker's default `interval` is 30 seconds, which means a slow first check and slow recovery detection. Tune it: a short `interval` during startup, `start_period` to forgive failures while the service boots, and `start_interval` (Docker 25 and later) to check often during that period only. `docker inspect --format '{{json .State.Health}}'` shows the status and the output of recent checks; Docker keeps only the last five. In CI, `docker compose up -d --wait` blocks until every service is running and healthy, and fails the job if one isn't: ours printed `Healthy` for both and exited 0.
+
+### restart: on-failure hides the problem
+
+The other common fix is a <Term id="restart-policy">restart policy</Term> on the app. We tried it without a healthcheck: the app crashed with ECONNREFUSED six times, Docker restarted it after each one, and the seventh attempt connected. `docker compose ps` then said `Up 17 seconds`. Only `RestartCount=6` and the logs told the story. It works, and it trains everyone to ignore crash loops, including the real one next month.
+
+### The app should cope anyway
+
+Startup order only helps at startup. In production, databases restart, fail over and drop connections while your app is running, and nothing in Compose helps then. The robust fix is in the app: retry the first connection with a backoff instead of exiting, use a pool that reconnects, and report not-ready on your own health endpoint until the database answers. A good healthcheck plus `service_healthy` keeps local start-up clean; retries keep production up.
+
+### One more trap: $ in values
+
+Compose substitutes `${VARIABLE}` and `$VARIABLE` in your file from the environment and `.env`. A password containing `$` gets cut:
+
+```text title="DB_PASSWORD: pa$word in compose.yaml (real output)"
+level=warning msg="The \"word\" variable is not set. Defaulting to a blank string."
+$ docker compose run --rm app env
+DB_PASSWORD=pa
+ESCAPED=pa$word
+```
+
+The container received `pa`, and the database refuses the login. Write `$$` for a literal dollar sign, or keep secrets out of the YAML: an `env_file`, or Compose secrets.
+
+<Callout type="story" title="Think of it like this">
+A restaurant opening for the evening. Compose is the manager unlocking the doors in order: kitchen first, then the front of house. "Started" means the staff walked in. The cooks still need half an hour of prep before the first order can be cooked. A healthcheck is someone asking "are you ready?": ask the cook on the phone in the back office (the socket) and you hear "yes" while the stoves are still cold; ask at the pass where orders actually go (the TCP port) and you get the true answer.
+</Callout>
+
+## What breaks
+
+| What you see | What's really happening | Fix |
+| --- | --- | --- |
+| `ECONNREFUSED` to the database on a fresh `up`, fine on the second | `depends_on` only ordered the starts; the database was still initializing | A healthcheck plus `condition: service_healthy`, and retries in the app |
+| Still `ECONNREFUSED` with a healthcheck | `pg_isready` without `-h` checked the init server's Unix socket | Check over TCP: `pg_isready -h 127.0.0.1 …`, or a real query |
+| `docker compose ps` says `Up`, logs full of connection errors | A restart policy looping until the database came up | Look at `RestartCount`; fix readiness instead of relying on restarts |
+| The app takes 30 seconds to start after db is ready | The default healthcheck interval is 30 s | Shorter `interval`, or `start_period` with `start_interval` |
+| Login fails with a password containing `$` | Compose interpolated `$word` as a variable | `$$` in the file, or `env_file`/secrets |
+| Data gone after cleaning up | `docker compose down -v` deletes named volumes | Plain `down`; back up before `-v` |
+| A config change didn't apply | The service wasn't recreated, or you edited a different file than Compose read | `docker compose config` shows the resolved file; `up -d` recreates changed services |
+| CI passes `up` and fails the tests | `up -d` returns once containers start | `docker compose up -d --wait` |
+
+## Field notes: when Compose says yes and the app says no
+
+<Steps>
+<Step title="Read every service's real state">
+`docker compose ps -a` shows exited containers too, with exit codes. Health shows as `(healthy)`, `(health: starting)` or `(unhealthy)`.
+</Step>
+<Step title="Line up the logs by time">
+`docker compose logs -t` with timestamps. Find when the dependency was really ready (for Postgres, the TCP `listening on` line) and when the app tried to connect.
+</Step>
+<Step title="Check what the healthcheck actually tests">
+`docker inspect <container> --format '{{json .State.Health}}'` shows the output of the last checks. `/run/postgresql:5432 - accepting connections` means it tested the socket, not the network.
+</Step>
+<Step title="See the configuration Compose really uses">
+`docker compose config` prints the file after interpolation and defaults. Variables that came out blank, or a `depends_on` without `condition`, show up there.
+</Step>
+<Step title="Test from a fresh state">
+`docker compose down -v`, then `up`: an empty volume reproduces the first-start initialization your teammates and CI see. Your warm laptop never does.
+</Step>
+<Step title="Make the app retry">
+Retry the first database connection with backoff, and expose readiness on a health endpoint. Then use that endpoint as the app's own healthcheck, so services that depend on the app wait for it too.
+</Step>
+</Steps>
+
+## What developers often get wrong
+
+**"`Started` means the service is ready."** It means a process started. Readiness is the app's business, and needs a check.
+
+**"`depends_on` waits for the database."** Only for its container to start, unless you add `condition: service_healthy` and a healthcheck.
+
+**"Healthy means ready for my app."** Healthy means the check's command exited 0. Ours checked a socket the app never uses.
+
+**"`restart: on-failure` fixes startup races."** It retries until the race is won, and hides the crash count.
+
+**"Compose order solves database outages."** It only orders startup. Production connections drop at any time; the app has to retry.
+
+**"`docker compose down` is safe for data."** Plain `down` is. `down -v` deletes your named volumes.
+
+## Summary
+
+<FiveQuestions
+  problem="Starting a multi-container application, with its network, volumes and dependencies, from one file, in the right order, the same way on every machine."
+  sees="Started for every service and exit code 0, followed by Exited (1) and ECONNREFUSED in the app's logs; healthchecks that report healthy while the app still can't connect; Up containers with long restart counts."
+  underneath="Compose creates a project network, named volumes and project-service-1 containers, tracked by labels and a config hash. Started means the main process started. depends_on orders starts; with condition: service_healthy it waits for a healthcheck, a command run inside the container whose exit code sets the health status. Postgres's first start runs a socket-only temporary server before the real TCP one."
+  breaks="depends_on without a condition, healthchecks that test the wrong thing (the socket instead of TCP), the 30-second default interval, restart policies that hide crash loops, $ interpolation in passwords, and down -v deleting data."
+  misconception="That Started means ready, that depends_on waits for readiness, that healthy means usable, that restart policies fix races, that startup order handles outages, and that down never touches data."
+/>
+
+## Test yourself
+
+<Quiz
+  questions={[
+    {
+      q: "What does 'Container shop-db-1 Started' in docker compose up's output tell you?",
+      options: ["Postgres is accepting connections", "db's main process has started; nothing about readiness", "The healthcheck passed", "The volume is initialized"],
+      answer: 1,
+      why: "Our Postgres reported Started at +0.0 s and accepted TCP connections at +13.3 s.",
+    },
+    {
+      q: "With depends_on: [db] and no condition, when does Compose start the app?",
+      options: ["When Postgres is ready", "As soon as db's container has started", "After a fixed 10 seconds", "When the healthcheck passes"],
+      answer: 1,
+      why: "The app started 1.3 seconds after db and failed with ECONNREFUSED at 3.2 seconds.",
+    },
+    {
+      q: "Why did the healthcheck pg_isready -U postgres pass while TCP connections were still refused?",
+      options: ["pg_isready is buggy", "Without -h it connects through the Unix socket, and Postgres's temporary init server listens there only", "Docker ignored the result", "The healthcheck ran in the app container"],
+      answer: 1,
+      why: "Healthy at +4.4 s; the real TCP listener appeared at +9.7 s.",
+    },
+    {
+      q: "Which healthcheck fixed the race in our tests?",
+      options: ["pg_isready -U postgres", "pg_isready -h 127.0.0.1 -U postgres -d shop", "test: true", "No healthcheck, just depends_on"],
+      answer: 1,
+      why: "Checking over TCP waits for the real server; the app connected on its first attempt.",
+    },
+    {
+      q: "With restart: on-failure and no healthcheck, what did docker compose ps show after the app finally connected?",
+      options: ["Exited (1)", "Up 17 seconds, with no sign of the six crashes", "Restarting", "unhealthy"],
+      answer: 1,
+      why: "Only RestartCount=6 and the logs showed the crash loop.",
+    },
+    {
+      q: "How does Compose know whether to recreate a container on the next up?",
+      options: ["It always recreates everything", "It compares a config hash stored in a label on the container", "It asks the image registry", "It checks file timestamps"],
+      answer: 1,
+      why: "com.docker.compose.config-hash; changing one env var recreated only that service.",
+    },
+    {
+      q: "A password in compose.yaml is \"pa$word\". What does the container receive?",
+      options: ["pa$word", "pa, plus a warning that the word variable is not set", "An error", "word"],
+      answer: 1,
+      why: "Compose interpolates $word. Write $$ for a literal dollar sign.",
+    },
+    {
+      q: "What's the difference between docker compose down and down -v?",
+      options: ["None", "down keeps named volumes; down -v deletes them, and their data", "down -v is verbose", "down -v removes images"],
+      answer: 1,
+      why: "Our down kept shop_pgdata; down -v printed Volume shop_pgdata Removed.",
+    },
+  ]}
+/>
+
+## Interview questions you should be able to answer
+
+<Interview>
+<Question q="How do you make a service in Docker Compose wait until its database is ready?">
+Give the database a healthcheck that tests what clients use, such as pg_isready -h 127.0.0.1 or a real query over TCP, with a short interval and a start_period, and set depends_on with condition: service_healthy on the dependent service. Also make the app itself retry its initial connection with backoff, because depends_on only helps at startup and databases can restart later.
+</Question>
+<Question q="What's the difference between a container being started, healthy and ready?">
+Started means its main process is running. Healthy means its configured healthcheck command has exited 0, which is only as accurate as that command. Ready is the application-level truth: the service can do its job for its clients. A good healthcheck makes healthy match ready; a poor one, like checking a Unix socket during Postgres initialization, doesn't.
+</Question>
+<Question q="Why can a database healthcheck pass before the database accepts connections?">
+Because it may test a different path than clients use. The official Postgres image initializes a fresh volume with a temporary server listening only on a Unix socket, then restarts into the real server listening on TCP. pg_isready without -h tests the socket, so it reports accepting connections during initialization, while TCP connections from other containers are refused.
+</Question>
+<Question q="What does docker compose up actually create, and how does it decide what to recreate?">
+A project-scoped default network, any declared named volumes, and containers named project-service-index, all labelled with the project, service and a hash of the service configuration. On subsequent runs it compares the desired configuration hash with the label on the existing container: unchanged services stay running, changed ones are recreated, and dependencies are handled in order.
+</Question>
+<Question q="Is restart: on-failure a good fix for startup ordering problems?">
+It masks them. The app crashes and restarts until the dependency happens to be ready, so the stack eventually works, but the crashes are hidden behind an Up status and a restart count, startup time is unpredictable, and the same policy hides genuine crash loops. Prefer health-based ordering plus in-app retries, and alert on restart counts.
+</Question>
+<Question q="How would you use Compose in CI to run integration tests reliably?">
+Start from a clean state, run docker compose up -d --wait so the job blocks until services are healthy and fails if any aren't, with healthchecks that test real readiness. Then run the tests, collect docker compose logs on failure, and tear down with down -v so the next run gets a fresh volume. Keep secrets out of the YAML, and pin image versions or digests.
+</Question>
+</Interview>
+
+## What's next
+
+That's the end of **Week 3: Docker Under the Hood**. You've seen [what docker run starts](/posts/you-typed-docker-run/), [what a container is separated from](/posts/a-container-isnt-a-small-vm/), [how the build cache decides](/posts/why-docker-rebuilt-everything/), [where a gigabyte image comes from](/posts/why-your-docker-image-is-1gb/), [who answers a container's DNS](/posts/containers-find-each-other-by-name/), [where its data lives](/posts/where-did-your-container-data-go/), and now why Started isn't ready.
+
+The database in this post took 13 seconds to start and refused connections until it had. Next week goes inside it: **Databases Under the Hood**, starting with what actually happens when you run `SELECT`. [See the whole database series](/series/4/).
+
+### Sources and further reading
+
+- Docker docs: [Control startup and shutdown order in Compose](https://docs.docker.com/compose/how-tos/startup-order/)
+- Compose specification: [depends_on](https://docs.docker.com/reference/compose-file/services/#depends_on) and [healthcheck](https://docs.docker.com/reference/compose-file/services/#healthcheck)
+- Docker docs: [Dockerfile reference: HEALTHCHECK](https://docs.docker.com/reference/dockerfile/#healthcheck), including `start_period` and `start_interval`
+- Docker docs: [docker compose up](https://docs.docker.com/reference/cli/docker/compose/up/), including `--wait`, and [Interpolation](https://docs.docker.com/reference/compose-file/interpolation/)
+- PostgreSQL docs: [pg_isready](https://www.postgresql.org/docs/current/app-pg-isready.html)
+- docker-library/postgres: [docker-entrypoint.sh](https://github.com/docker-library/postgres/blob/master/docker-entrypoint.sh), where the temporary server is started with `listen_addresses=''`
