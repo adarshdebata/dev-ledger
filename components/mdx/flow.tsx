@@ -1,5 +1,5 @@
 import { BALANCER, EDGE, PROXY, type FlowData } from "./flow-data";
-import { DOCKER_RUN } from "./flow-docker";
+import { CONTAINER_DNS, DOCKER_RUN } from "./flow-docker";
 import { inline } from "./inline";
 import { FlowPlayer } from "./lazy";
 
@@ -71,3 +71,4 @@ export const ProxyFlow = () => <FlowFigure data={PROXY} />;
 export const BalancerFlow = () => <FlowFigure data={BALANCER} />;
 export const EdgeFlow = () => <FlowFigure data={EDGE} />;
 export const RunFlow = () => <FlowFigure data={DOCKER_RUN} />;
+export const DnsFlow = () => <FlowFigure data={CONTAINER_DNS} />;
