@@ -2,12 +2,26 @@
 
 import { useState } from "react";
 import { motion } from "motion/react";
-import { AppWindow, Boxes, Check, Cloud, Network, Server, Split, X, type LucideIcon } from "lucide-react";
+import { AppWindow, Box, Boxes, Check, Cloud, Cog, Database, Globe, Network, Package, Server, Split, Terminal, X, type LucideIcon } from "lucide-react";
 import { inline } from "./inline";
 import type { ActorIcon, FlowData, FlowMsg, Tone } from "./flow-data";
 import { PlayerControls, useStepPlayer } from "./step-player";
 
-const ICONS: Record<ActorIcon, LucideIcon> = { browser: AppWindow, proxy: Network, server: Server, balancer: Split, edge: Cloud, origin: Server, service: Boxes };
+const ICONS: Record<ActorIcon, LucideIcon> = {
+  browser: AppWindow,
+  proxy: Network,
+  server: Server,
+  balancer: Split,
+  edge: Cloud,
+  origin: Server,
+  service: Boxes,
+  terminal: Terminal,
+  daemon: Cog,
+  registry: Package,
+  container: Box,
+  database: Database,
+  internet: Globe,
+};
 const EASE = [0.22, 1, 0.36, 1] as const;
 
 const LINE: Record<Tone, string> = { default: "bg-accent-soft", ok: "bg-ok", bad: "bg-bad", warn: "bg-warn", muted: "bg-line-strong" };
