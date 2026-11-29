@@ -461,6 +461,19 @@ const MOTIFS: Record<Motif, React.ReactNode> = {
       <circle cx="130" cy="51" r="3.5" className="thumb-pulse fill-teal-soft" />
     </>
   ),
+  // A container's layers with its writable top crossed out, and a volume beside it that stays.
+  volume: (
+    <>
+      <rect x="12" y="20" width="70" height="12" rx="3" strokeWidth="1.5" strokeDasharray="3 3" className="thumb-pulse fill-bad/10 stroke-bad" />
+      {[0, 1, 2].map((i) => (
+        <rect key={i} x="12" y={38 + i * 15} width="70" height="11" rx="3" strokeWidth="1.5" className="fill-card stroke-line-strong" />
+      ))}
+      <path d="M86 26 H104" strokeWidth="1.6" strokeDasharray="3 3" className="thumb-flow stroke-teal-soft" />
+      <ellipse cx="128" cy="24" rx="20" ry="7" strokeWidth="1.5" className="fill-teal-tint stroke-teal-soft" />
+      <path d="M108 24 V70 A20 7 0 0 0 148 70 V24" strokeWidth="1.5" className="fill-teal-tint stroke-teal-soft" />
+      <path d="M108 40 A20 7 0 0 0 148 40 M108 55 A20 7 0 0 0 148 55" strokeWidth="1.2" fill="none" className="stroke-teal-soft/60" />
+    </>
+  ),
   // A project, its packages, and the one shared store they all link into.
   deps: (
     <>
