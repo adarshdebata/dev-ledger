@@ -178,6 +178,7 @@ export const weeks: Week[] = [
       {
         day: 7,
         title: "docker compose up Said Started. Why Is Your App Still Failing?",
+        slug: "docker-compose-up-said-started",
         about:
           "What Compose actually creates, the order it starts things in, why depends_on doesn't wait for your database to be ready, and how health checks fix it.",
       },
