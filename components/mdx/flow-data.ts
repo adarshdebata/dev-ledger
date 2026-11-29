@@ -5,7 +5,20 @@
  */
 
 export type Tone = "default" | "ok" | "bad" | "warn" | "muted";
-export type ActorIcon = "browser" | "proxy" | "server" | "balancer" | "edge" | "origin" | "service";
+export type ActorIcon =
+  | "browser"
+  | "proxy"
+  | "server"
+  | "balancer"
+  | "edge"
+  | "origin"
+  | "service"
+  | "terminal"
+  | "daemon"
+  | "registry"
+  | "container"
+  | "database"
+  | "internet";
 export type FlowActor = { id: string; label: string; sub?: string; icon: ActorIcon };
 export type FlowMsg = { from: string; to: string; label: string; tone?: Tone };
 export type FlowStep = {
