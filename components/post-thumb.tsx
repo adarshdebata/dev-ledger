@@ -352,6 +352,31 @@ const MOTIFS: Record<Motif, React.ReactNode> = {
       <circle cx="138" cy="50" r="6" className="thumb-pulse fill-accent-soft" />
     </>
   ),
+  // Two processes on one machine, each behind its own walls; a memory bar fills to its limit.
+  isolate: (
+    <>
+      <rect x="8" y="10" width="144" height="80" rx="8" strokeWidth="1.5" className="fill-card stroke-line-strong" />
+      {[20, 84].map((x, i) => (
+        <g key={x}>
+          <rect
+            x={x}
+            y="22"
+            width="56"
+            height="40"
+            rx="6"
+            strokeWidth="1.5"
+            strokeDasharray="4 3"
+            className={i === 0 ? "fill-teal-tint stroke-teal-soft" : "fill-accent-tint stroke-accent-soft"}
+          />
+          <circle cx={x + 16} cy="42" r="6" className={`thumb-pulse ${i === 0 ? "fill-teal-soft" : "fill-accent-soft"}`} style={{ animationDelay: `${i * 0.3}s` }} />
+          <rect x={x + 28} y="38" width="20" height="3.5" rx="1.75" className="fill-line-strong" />
+          <rect x={x + 28} y="45" width="14" height="3.5" rx="1.75" className="fill-line" />
+        </g>
+      ))}
+      <rect x="20" y="72" width="120" height="7" rx="3.5" className="fill-line" />
+      <rect x="20" y="72" width="96" height="7" rx="3.5" className="thumb-grow fill-bad" />
+    </>
+  ),
   // A project, its packages, and the one shared store they all link into.
   deps: (
     <>
