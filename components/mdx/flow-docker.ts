@@ -185,3 +185,162 @@ export const DOCKER_RUN: FlowData = {
     },
   ],
 };
+
+/* ------------------------------------------------------------------ container networking and DNS */
+
+export const CONTAINER_DNS: FlowData = {
+  title: "Who answers when your app connects to api",
+  sub: "a user-defined bridge network, shopnet (172.18.0.0/16), on Docker Desktop 4.94",
+  logTitle: "Inside the containers",
+  actors: [
+    { id: "app", label: "app", sub: "172.18.0.3", icon: "container" },
+    { id: "dns", label: "Docker DNS", sub: "127.0.0.11", icon: "daemon" },
+    { id: "api", label: "api", sub: "172.18.0.2", icon: "container" },
+    { id: "nat", label: "Bridge + NAT", sub: "br-46b2c47dd6ac", icon: "proxy" },
+    { id: "net", label: "Internet", sub: "example.com", icon: "internet" },
+  ],
+  scenarios: [
+    {
+      id: "name",
+      label: "By name",
+      intro: "Both containers are on a network you created with `docker network create shopnet`. The app connects to `http://api/`. Follow the name, then the packets.",
+      steps: [
+        {
+          title: "The app asks its resolver",
+          caption:
+            "Docker wrote the container's `/etc/resolv.conf`: one nameserver, `127.0.0.11`, an address on the container's own loopback. The query never leaves the container's network namespace.",
+          msgs: [{ from: "app", to: "dns", label: "A? api" }],
+          badges: { app: { text: "nameserver 127.0.0.11" } },
+          log: ["$ cat /etc/resolv.conf", "nameserver 127.0.0.11", "options ndots:0", "# ExtServers: [host(192.168.65.7)]"],
+        },
+        {
+          title: "Nothing listens on port 53",
+          caption:
+            "Rules inside the container's namespace send port 53 to a random high port on the same address. That socket belongs to dockerd, which opened it inside the container's namespace. The container itself runs nothing but your app.",
+          msgs: [{ from: "app", to: "dns", label: "udp :53 → :52797" }],
+          badges: { dns: { text: "dockerd's socket" } },
+          log: [
+            "-A DOCKER_OUTPUT -d 127.0.0.11/32 -p udp -m udp --dport 53 -j DNAT --to-destination 127.0.0.11:52797",
+            "-A DOCKER_OUTPUT -d 127.0.0.11/32 -p tcp -m tcp --dport 53 -j DNAT --to-destination 127.0.0.11:33365",
+            "udp   UNCONN  127.0.0.11:52797",
+            "tcp   LISTEN  127.0.0.11:33365",
+          ],
+        },
+        {
+          title: "Docker answers from its own records",
+          caption:
+            "dockerd knows every container on shopnet and its address, and answers in no time. Note the TTL: 600 seconds. Anything that caches the answer can keep using it for ten minutes.",
+          msgs: [{ from: "dns", to: "app", label: "api → 172.18.0.2 (TTL 600)", tone: "ok" }],
+          log: [";; ANSWER SECTION:", "api.            600   IN   A   172.18.0.2", ";; Query time: 0 msec", ";; SERVER: 127.0.0.11#53(127.0.0.11) (UDP)"],
+        },
+        {
+          title: "The traffic goes straight across the bridge",
+          caption:
+            "DNS only handed over an address. The connection goes from the app's `eth0`, through its virtual cable, across the bridge, and into api's: no NAT, no port publishing. Inside one network, every port of every container is reachable.",
+          msgs: [
+            { from: "app", to: "api", label: "GET / → 172.18.0.2:80" },
+            { from: "api", to: "app", label: "200 OK", tone: "ok" },
+          ],
+          result: { ok: true, text: "found by name, reached directly" },
+        },
+      ],
+    },
+    {
+      id: "default",
+      label: "Default bridge",
+      intro: "The same two containers started without `--network`, so they land on Docker's default bridge network. Same Docker, same name, different answer.",
+      steps: [
+        {
+          title: "No embedded DNS here",
+          caption:
+            "On the default bridge, Docker copies the host's resolver into the container instead of using `127.0.0.11`. The host's DNS has never heard of your containers.",
+          msgs: [{ from: "app", to: "nat", label: "A? api-default → host DNS" }],
+          badges: { app: { text: "nameserver 192.168.65.7" } },
+          log: ["$ cat /etc/resolv.conf", "nameserver 192.168.65.7", "# Based on host file: '/etc/resolv.conf' (legacy)"],
+        },
+        {
+          title: "The name doesn't exist",
+          caption:
+            "The container is running, its IP works, but its name resolves nowhere. Container names on the default bridge were only ever resolvable through the old `--link` flag. Create a network, and names work.",
+          msgs: [{ from: "nat", to: "app", label: "no such name", tone: "bad" }],
+          log: ["$ docker run --rm alpine ping -c1 -W1 api-default", "! ping: bad address 'api-default'"],
+          result: { ok: false, text: "names work only on user-defined networks" },
+        },
+      ],
+    },
+    {
+      id: "out",
+      label: "To the internet",
+      intro: "The app calls an outside API. Its address, 172.18.0.3, is private: no router on the internet could send a reply to it.",
+      steps: [
+        {
+          title: "Outside names are forwarded",
+          caption: "Docker's DNS doesn't know example.com, so it forwards the question to the host's resolver, the `ExtServers` line in resolv.conf, and passes the answer back.",
+          msgs: [
+            { from: "app", to: "dns", label: "A? example.com" },
+            { from: "dns", to: "nat", label: "forward to 192.168.65.7" },
+            { from: "dns", to: "app", label: "104.20.23.154", tone: "ok" },
+          ],
+          log: ["example.com.    300   IN   A   104.20.23.154", ";; SERVER: 127.0.0.11#53(127.0.0.11) (UDP)"],
+        },
+        {
+          title: "The source address is rewritten on the way out",
+          caption:
+            "Packets from shopnet that leave through anything but its own bridge are masqueraded: their source becomes the host's address, and replies are translated back. That one rule is all \"containers have internet access\" means.",
+          msgs: [
+            { from: "app", to: "nat", label: "from 172.18.0.3" },
+            { from: "nat", to: "net", label: "from the host's address" },
+          ],
+          badges: { nat: { text: "MASQUERADE" } },
+          log: ["-A POSTROUTING -s 172.18.0.0/16 ! -o br-46b2c47dd6ac -j MASQUERADE"],
+        },
+        {
+          title: "HTTP works. HTTPS didn't, on this laptop",
+          caption:
+            "Plain HTTP came back fine. HTTPS failed: a security product on this laptop re-signs HTTPS traffic with its own certificate. The host trusts that certificate; the container has its own certificate store, which doesn't.",
+          msgs: [
+            { from: "net", to: "app", label: "HTTP: 200", tone: "ok" },
+            { from: "net", to: "app", label: "HTTPS: unknown certificate", tone: "bad" },
+          ],
+          log: ["$ wget -qO- http://example.com/ | grep -o '<title>.*</title>'", "<title>Example Domain</title>", "$ node -e \"fetch('https://example.com/')\"", "! fetch failed: SELF_SIGNED_CERT_IN_CHAIN - self-signed certificate in certificate chain"],
+          result: { ok: false, text: "the container trusts its own CA list, not the host's" },
+        },
+      ],
+    },
+    {
+      id: "restart",
+      label: "Restarted",
+      intro: "A proxy in front of api looked up its address once, at startup, and kept it. Then api was stopped and started again.",
+      steps: [
+        {
+          title: "The address is looked up and kept",
+          caption: "Many proxies and connection pools resolve a name once and reuse the address. Docker's 600-second TTL invites caching too.",
+          msgs: [
+            { from: "app", to: "dns", label: "A? api" },
+            { from: "dns", to: "app", label: "172.18.0.2", tone: "ok" },
+          ],
+          badges: { app: { text: "cached api = 172.18.0.2" } },
+        },
+        {
+          title: "api stops, and its address is reused",
+          caption: "While api was down, another container joined shopnet and was given the free address 172.18.0.2. Addresses on a network are handed out again, not reserved.",
+          msgs: [{ from: "nat", to: "api", label: "172.18.0.2 → a new container", tone: "warn" }],
+          badges: { api: { text: "stopped", tone: "warn" } },
+          log: ["api before:        172.18.0.2", "squatter took:     172.18.0.2", "api after restart: 172.18.0.5"],
+        },
+        {
+          title: "The cached address now reaches the wrong container",
+          caption:
+            "DNS already says 172.18.0.5. The proxy still sends to 172.18.0.2, which now belongs to something else: a refused connection if you're lucky, the wrong service if you're not. Resolve names at request time, or reload whatever cached them.",
+          msgs: [
+            { from: "app", to: "nat", label: "→ 172.18.0.2 (stale)", tone: "bad" },
+            { from: "dns", to: "app", label: "api is now 172.18.0.5" },
+          ],
+          badges: { api: { text: "now 172.18.0.5", tone: "ok" } },
+          log: ["$ dig +short api", "172.18.0.5"],
+          result: { ok: false, text: "names are stable; addresses aren't" },
+        },
+      ],
+    },
+  ],
+};
