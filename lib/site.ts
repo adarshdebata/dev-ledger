@@ -136,6 +136,7 @@ export const weeks: Week[] = [
       {
         day: 1,
         title: "You Typed docker run. What Actually Started?",
+        slug: "you-typed-docker-run",
         about:
           "An image is a stack of files, a container is a process. Follow docker run as it pulls layers, creates the container, gives it its own view of the machine and starts your command.",
       },
