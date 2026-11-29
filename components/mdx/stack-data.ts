@@ -473,3 +473,125 @@ export const BUILD: StackData = {
     },
   ],
 };
+
+/* ------------------------------------------------------------------ image size */
+
+const layer = (label: string, size: number, tone: StackTone = "default", detail?: string, badge?: StackRow["badge"]): StackRow => ({
+  label,
+  size,
+  sizeLabel: size >= 1 ? `${size} MB` : `${Math.round(size * 1000)} kB`,
+  tone,
+  detail,
+  badge,
+});
+
+const APP_NAIVE = [
+  layer("COPY . .", 0.1),
+  layer("RUN npm install", 56.3, "warn", "node_modules 43 MB, with TypeScript and @types; npm's cache 9.1 MB"),
+  layer("RUN npm run build", 1.41, "default", "the compiled app itself: dist/ is 8 kB"),
+];
+const NODE24 = [
+  layer("Debian 12 bookworm", 133, "muted"),
+  layer("apt: curl, ca-certificates, …", 51.5, "muted"),
+  layer("apt: git and other version-control tools", 194, "warn"),
+  layer("apt: gcc, g++, make, python3, dev libraries", 619, "bad", "a whole C toolchain, for compiling native modules"),
+  layer("Node.js 24", 218, "muted"),
+  layer("Yarn", 5.41, "muted"),
+];
+const SLIM = [layer("Debian 12 bookworm (slim)", 85.3, "muted"), layer("Node.js 24", 156, "muted"), layer("Yarn", 7.33, "muted")];
+const PROD = [layer("COPY --from=prod-deps node_modules", 16.7, "teal", "production dependencies only"), layer("COPY --from=build dist", 0.016, "teal")];
+
+export const DIET: StackData = {
+  title: "One app, six images",
+  sub: "orders-api in TypeScript: Express 5, pg, pino, zod · sizes from docker history (unpacked)",
+  rowsTitle: "Layers, largest bar = 650 MB",
+  termTitle: "Terminal",
+  sizeMax: 650,
+  scenarios: [
+    {
+      id: "builds",
+      label: "Six builds",
+      intro: "The same 8 kB of compiled JavaScript, packaged six ways. Press Next to go from the Dockerfile most of us write first to one with nothing left to remove.",
+      steps: [
+        {
+          title: "FROM node:24, npm install, build",
+          caption:
+            "The full `node:24` image is built for compiling things: 619 MB of C compilers and libraries, 194 MB of version-control tools. Our app adds 58 MB, mostly dependencies we only needed to build it. 1,278 MB of files to run 8 kB of code.",
+          rows: [...NODE24, ...APP_NAIVE],
+          meter: { label: "files in the image", value: 1278, max: 1278, unit: "MB" },
+          term: ["$ docker image ls sizedemo:1-naive", "IMAGE              DISK USAGE   CONTENT SIZE", "sizedemo:1-naive        1.7GB          425MB", "$ docker run --rm sizedemo:1-naive which gcc make python3 git", "/usr/bin/gcc", "/usr/bin/make", "/usr/bin/python3", "/usr/bin/git"],
+        },
+        {
+          title: "Delete things in a later step",
+          caption:
+            "We added `RUN rm -rf /root/.npm node_modules/typescript`. The image got 17 kB bigger. Layers only ever add: the new layer holds markers saying \"these files are deleted\", while the bytes stay in the 56.3 MB layer below, and still ship.",
+          rows: [...NODE24, ...APP_NAIVE, layer("RUN rm -rf /root/.npm node_modules/typescript", 0.016, "bad", "whiteout markers only", { text: "+16.4 kB", tone: "bad" })],
+          meter: { label: "files in the image", value: 1278, max: 1278, unit: "MB" },
+          term: ["$ docker history sizedemo:2-delete-later", "16.4kB   RUN … rm -rf /root/.npm node_modules/typescript", "1.41MB   RUN … npm run build", "56.3MB   RUN … npm install", "# inspect Size: 1,703,862,183 → 1,703,879,246 bytes"],
+          result: { ok: false, text: "17 kB bigger, not smaller" },
+        },
+        {
+          title: "A slim base",
+          caption:
+            "`node:24-slim` is Debian with Node.js and nothing for building: 88 OS packages instead of 413. Same single-stage Dockerfile, a quarter of the size. The dev dependencies still ship.",
+          rows: [...SLIM, layer("COPY package.json package-lock.json ./", 0.06), layer("RUN npm ci", 56.3, "warn", "dev dependencies included"), layer("COPY . .", 0.05), layer("RUN npm run build", 1.41)],
+          meter: { label: "files in the image", value: 306, max: 1278, unit: "MB" },
+          term: ["$ docker image ls sizedemo:3-slim", "sizedemo:3-slim          403MB         96.2MB"],
+        },
+        {
+          title: "Multi-stage: ship only what runs",
+          caption:
+            "Build in one stage, install production dependencies in another, and copy only `dist/` and the production `node_modules` into a clean final stage. TypeScript, the @types packages and npm's cache never reach it: 16.7 MB of dependencies instead of 56.3.",
+          rows: [...SLIM, ...PROD],
+          meter: { label: "files in the image", value: 265, max: 1278, unit: "MB" },
+          term: ["$ docker image ls sizedemo:4-multistage", "sizedemo:4-multistage    349MB         82.9MB", "$ docker run --rm sizedemo:4-multistage du -sh /app/node_modules", "16M	/app/node_modules"],
+        },
+        {
+          title: "The same, on Alpine",
+          caption: "Alpine's base is 9 MB. Node.js itself is now most of the image: 167 MB of the 197. From here, the app can't get much smaller than its runtime.",
+          rows: [layer("Alpine 3.24 (minirootfs)", 9.09, "muted"), layer("Node.js 24", 167, "muted"), layer("Yarn", 5.48, "muted"), ...PROD],
+          meter: { label: "files in the image", value: 197, max: 1278, unit: "MB" },
+          term: ["$ docker image ls sizedemo:5-alpine", "sizedemo:5-alpine        263MB         64.6MB"],
+        },
+        {
+          title: "Distroless: no shell at all",
+          caption:
+            "Node.js, the C libraries it links to, certificates and time zones: 14 packages, no shell, no package manager. The smallest of the six, and nothing for an attacker, or you, to type into.",
+          rows: [layer("Debian 13 libraries: libc6, libssl3, libstdc++6, tzdata, …", 32, "muted", "14 packages in all"), layer("Node.js 24", 127, "muted"), ...PROD],
+          meter: { label: "files in the image", value: 176, max: 1278, unit: "MB" },
+          term: ["$ docker image ls sizedemo:6-distroless", "sizedemo:6-distroless    234MB         57.6MB", "$ docker exec dl-app sh", "! OCI runtime exec failed: exec failed: unable to start container process: exec: \"sh\": executable file not found in $PATH"],
+          result: { ok: true, text: "1,278 MB → 176 MB of files" },
+        },
+      ],
+    },
+    {
+      id: "three",
+      label: "Three sizes",
+      intro: "`docker image ls` shows two columns, and the files inside the image are a third number. Which one is \"the size\" depends on what you're paying for.",
+      steps: [
+        {
+          title: "The naive image",
+          caption:
+            "1,278 MB of files is what a container sees. 425 MB is what a registry stores and a server downloads: the layers, compressed. And Docker's containerd image store keeps both the compressed layers and the unpacked files, so DISK USAGE is the two added together.",
+          rows: [
+            layer("files in the image (unpacked)", 1278, "warn", "the sum of docker history's sizes"),
+            layer("CONTENT SIZE: download, compressed", 425, "default", "what pull and push move"),
+            layer("DISK USAGE: both together", 1703, "bad", "1,278 + 425, on the containerd image store"),
+          ],
+          term: ["$ docker image ls sizedemo:1-naive", "IMAGE              DISK USAGE   CONTENT SIZE", "sizedemo:1-naive        1.7GB          425MB"],
+        },
+        {
+          title: "The distroless image",
+          caption: "Every number shrinks together. The download is what your deploys and autoscaling wait for: 425 MB versus 57.6 MB, on every new server.",
+          rows: [
+            layer("files in the image (unpacked)", 176, "teal"),
+            layer("CONTENT SIZE: download, compressed", 57.6, "teal"),
+            layer("DISK USAGE: both together", 234, "teal"),
+          ],
+          term: ["$ docker image ls sizedemo:6-distroless", "sizedemo:6-distroless    234MB         57.6MB"],
+          result: { ok: true, text: "download: 425 MB → 57.6 MB" },
+        },
+      ],
+    },
+  ],
+};
