@@ -1,0 +1,306 @@
+---
+title: "You Changed One Line. Why Did Docker Rebuild Everything?"
+subtitle: "We built the same app with two Dockerfiles and made the same edits to both. One line of code re-ran npm ci in one and not the other; so did an empty git commit. How the build cache decides."
+date: 2026-11-30
+series: 3
+roadmap: [45, 46, 47, 48]
+tags: [docker, builds, caching, ci, debugging]
+author: adarshdebata
+thumb: cache
+summary: "Each Dockerfile instruction becomes a step with a cache key: the instruction, its parent step and, for COPY, the checksums of the files it copies. Once one step misses, every step after it runs again. That's why COPY . . before npm ci reinstalls everything on every code change, and why an empty commit did the same when .git was in the build context. Copying the package files first, a .dockerignore, an ARG declared where it's used, and a cache mount for npm's downloads keep rebuilds to seconds."
+---
+
+**You use it every day. But do you actually know what happens underneath?** A container's filesystem, [as we saw](/posts/a-container-isnt-a-small-vm/), is a stack of image layers with a writable layer on top. This post is about where those layers come from, and about the cache that decides whether building them takes two seconds or two minutes.
+
+You fix a typo in one file and rebuild. The build sits on `RUN npm ci` again, downloading the same packages as last time. Your colleague's Dockerfile, for nearly the same app, rebuilds in seconds. CI is slow on every single run, even when nothing changed but the README.
+
+## What you see
+
+The same one-line change in `src/server.js`, built with two different Dockerfiles. Real BuildKit output, shortened:
+
+```text title="Dockerfile A: COPY . . before npm ci (real output)"
+#7 [3/4] COPY . .
+#7 DONE 0.4s
+#8 [4/4] RUN npm ci
+#8 DONE 7.9s
+```
+
+```text title="Dockerfile B: package files first (real output)"
+#7 [3/5] COPY package.json package-lock.json ./
+#7 CACHED
+#8 [4/5] RUN npm ci
+#8 CACHED
+#9 [5/5] COPY . .
+#9 DONE 0.5s
+```
+
+Same app, same edit. In A the whole build took 23.4 seconds and reinstalled 92 packages; in B it took 9.3 seconds and installed nothing.
+
+<Predict
+  question="You run touch src/server.js: the file's timestamp changes, its contents don't. Then you rebuild Dockerfile A. What happens to COPY . . and npm ci?"
+  options={[
+    "Both run again: the file changed",
+    "Both are CACHED: the cache compares contents, not timestamps",
+    "COPY runs, npm ci is cached",
+    "BuildKit refuses to build until the file changes",
+  ]}
+  answer={1}
+>
+**Both CACHED.** BuildKit's key for a COPY step is made from checksums of the copied files' contents, not their modification times. We tried it: after `touch`, every step said `CACHED`. That's why a fresh `git clone`, where every timestamp is new, can still use a cache built from another clone.
+</Predict>
+
+## What's underneath
+
+### A Dockerfile is a list of steps
+
+Every instruction is a build step. Steps that change files (`COPY`, `ADD`, `RUN`) produce a <Term id="image-layer">layer</Term>; steps that only change settings (`CMD`, `ENV`, `EXPOSE`, `ARG`) produce metadata. `docker history` shows both, newest first. This is image B:
+
+```text title="docker history (real output, shortened)"
+0B       CMD ["node" "src/server.js"]
+36.9kB   COPY . . # buildkit
+23.7MB   RUN |1 npm_config_registry=http://host.docke…
+53.2kB   COPY package.json package-lock.json ./ # bui…
+8.19kB   WORKDIR /app
+…        (node:24-alpine's own layers: Node 167MB, Alpine 9.09MB, …)
+```
+
+Our 92 packages are one 23.7 MB layer; the base image's Node.js is a 167 MB one. Notice the `RUN` line: it shows the value of a build argument we passed. We come back to that.
+
+### Every step has a cache key
+
+Before running a step, BuildKit computes a key and looks for a stored result under it. The <Term id="build-cache">build cache</Term> keys are built from:
+
+| Step | Key made from |
+| --- | --- |
+| `FROM` | The base image's digest |
+| `RUN` | The parent step's key and the command's **text** |
+| `COPY`, `ADD` | The parent step's key, the instruction, and checksums of every copied file |
+| Settings (`ENV`, `WORKDIR`, `ARG`…) | The parent step's key and the instruction |
+
+Two things follow. A `RUN` step is never re-evaluated as long as its text and everything above it are unchanged: whatever it fetched the first time is what you get. And every key includes the parent's key, so the steps form a chain.
+
+### The rule that explains every slow rebuild
+
+**Once one step misses, every step after it runs again.** Its parent changed, so its own key changed, all the way down the file. In Dockerfile A, `COPY . .` copies every file in the project, so any change anywhere misses there, and `npm ci` comes after it. In B, the step that `npm ci` depends on copies only `package.json` and `package-lock.json`, which change only when dependencies do.
+
+Press **Next** to replay both Dockerfiles with the same edits, then open the third scenario:
+
+<BuildStack />
+
+The fix is ordering: steps that change rarely go first, steps that change often go last.
+
+```dockerfile title="Dockerfile"
+FROM node:24-alpine
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY . .
+CMD ["node", "src/server.js"]
+```
+
+When you do add a dependency, `npm ci` runs, as it should: 16.1 seconds in our test. The cache isn't meant to skip real work, only work whose inputs haven't changed.
+
+### "Every file" means every file in the build context
+
+`COPY . .` copies from the <Term id="build-context">build context</Term>: the folder you pass to `docker build`, minus whatever <Term id="dockerignore">.dockerignore</Term> excludes. Two things live in most project folders that the image should never see:
+
+- **`.git`.** We made an empty commit, `git commit --allow-empty`, with no project file touched, and rebuilt Dockerfile A. `COPY . .` missed, because the commit had rewritten files inside `.git`, and `npm ci` ran again: 9.9 seconds for a commit message. With `.git` in `.dockerignore`, the next commit left every step cached.
+- **`node_modules`.** Without a `.dockerignore`, our context was `10.30MB`, sent in 8.3 seconds, against `45.18kB` with one. It's also the wrong `node_modules`: built on Windows, for Windows. Native packages inside it won't load on Linux, as [the node_modules post](/posts/why-node-modules-is-huge/) explained.
+
+```text title=".dockerignore"
+node_modules
+.git
+dist
+*.log
+.env
+```
+
+`.env` belongs there for a different reason: anything in the context can end up in a layer, and layers are readable by anyone who can pull the image.
+
+### A RUN is cached by its text, not its result
+
+We built an image with one step, `RUN date -u > /built-at`. It recorded `21:53:10`. We rebuilt a minute later and ran it again: `21:53:10`. The command never ran a second time; its text and parent were unchanged, so BuildKit reused the old layer.
+
+That's harmless for `date` and a real problem for `RUN apt-get update` on its own line: the package list is cached at whatever day it was first built, and a later `RUN apt-get install` installs from that stale list, sometimes failing with "not found" for versions that have since been removed. Keep `apt-get update && apt-get install …` in a single `RUN`, so they always miss together. When you need a genuinely fresh build, `docker build --no-cache` ignores the cache and `--pull` checks for a newer base image.
+
+### ARG: the cache buster hiding at the top of the file
+
+CI pipelines often pass the commit hash into the build: `--build-arg GIT_SHA=$COMMIT`. Declare `ARG GIT_SHA` near the top and you've made every `RUN` below it depend on that value, because a <Term id="build-arg">build argument</Term> is passed to `RUN` steps as an environment variable. We changed only the value, `c3` to `d4`: `COPY package.json …` stayed cached and `npm ci` ran again for 8.6 seconds, although it never reads `GIT_SHA`. Declare an `ARG` just before the step that uses it, usually a `LABEL` at the very end.
+
+And look again at the `docker history` above: `RUN |1 npm_config_registry=http://host.docke…`. Build argument values are recorded in the image's history, readable by anyone with the image. Never pass a token as a build argument; use a secret mount instead, which is visible to the one `RUN` that mounts it and never stored:
+
+```dockerfile title="Dockerfile"
+RUN --mount=type=secret,id=npm_token,env=NPM_TOKEN npm ci
+```
+
+### When dependencies do change: a cache mount
+
+A <Term id="cache-mount">cache mount</Term> keeps a folder between builds without putting it in any layer. Pointed at npm's download cache, it means a changed lockfile re-runs `npm ci`, but npm reuses every package it already downloaded:
+
+```dockerfile title="Dockerfile"
+RUN --mount=type=cache,target=/root/.npm npm ci
+```
+
+After adding one dependency, `npm ci` took 16.1 seconds without it and 5.1 seconds with it. Our packages came from a registry mirror on the same laptop, so on a real network the gap is bigger.
+
+### Your CI starts with an empty cache
+
+The cache lives where the builds run. A hosted CI runner is a fresh machine every time, so without configuration every CI build is a cold build, whatever order your Dockerfile is in. BuildKit can export the cache and import it next time: `--cache-to type=gha` and `--cache-from type=gha` on GitHub Actions, or a registry as the store. With `mode=max`, the intermediate steps are exported too, not just the final image's layers; without it, the expensive `npm ci` step of a multi-stage build often isn't cached at all.
+
+<Callout type="story" title="Think of it like this">
+A recipe card with numbered steps, and a cook who photographs the bowl after each one. Next time, as long as every step so far is word-for-word the same, they skip ahead to the photo. Change step 3, even just "a pinch more salt", and every photo after step 3 is useless: the bowl is different from there on. So you put "weigh the flour", which never changes, at the top, and "season to taste" at the bottom.
+</Callout>
+
+## What breaks
+
+| What you see | What's really happening | Fix |
+| --- | --- | --- |
+| Every code change re-runs `npm ci` | `COPY . .` comes before the install, so any file change misses there | Copy `package.json` and the lockfile, install, then copy the rest |
+| A docs-only commit rebuilds the dependencies | `.git` is in the build context | `.git` in `.dockerignore` |
+| `transferring context` takes seconds | `node_modules`, `.git` or build output in the context | A `.dockerignore` |
+| Every CI build re-runs everything | A build argument such as a commit hash declared near the top | Declare each `ARG` just before the step that uses it |
+| CI is always cold | Fresh runners, no imported cache | `--cache-from`/`--cache-to` (`type=gha` or a registry), `mode=max` |
+| A package version you expected isn't installed | An old `RUN apt-get update` layer reused | Update and install in one `RUN`; `--no-cache` when you need fresh |
+| A token is visible in `docker history` | It was passed as a build argument | `RUN --mount=type=secret` |
+
+## Field notes: find the step that misses
+
+<Steps>
+<Step title="Build with plain progress output">
+`docker build --progress=plain .` prints every step with `CACHED` or `DONE <seconds>`. The first step that isn't `CACHED` is the one to explain; everything after it is just following.
+</Step>
+<Step title="Ask what that step's key depends on">
+A `COPY`: which files does it copy, and which of them changed? A `RUN`: did its text change, or a step above it? An `ARG` above it with a new value?
+</Step>
+<Step title="Check what's in the build context">
+The `transferring context:` line shows its size. If it's more than your source code, read your `.dockerignore`. A context of a few kilobytes is normal for a small service.
+</Step>
+<Step title="Look at the layers you produced">
+`docker history <image>` shows each step's size and command. A huge `COPY` layer usually means something that shouldn't be in the context; a build argument in a `RUN` line shows what's been recorded.
+</Step>
+<Step title="Reorder from stable to volatile">
+Base image, system packages, dependency manifests, dependency install, source code, build, metadata. Each step should only depend on things that change less often than the steps after it.
+</Step>
+<Step title="Give CI the cache back">
+Export and import it: `docker buildx build --cache-from type=gha --cache-to type=gha,mode=max`. Then check the CI log for `CACHED` on the dependency step.
+</Step>
+</Steps>
+
+## What developers often get wrong
+
+**"Docker rebuilds the files that changed."** It rebuilds from the first step whose key changed, and every step after it, whatever those steps do.
+
+**"Touching a file invalidates the cache."** COPY keys come from file contents. Timestamps don't count.
+
+**"The cache knows when a RUN would give a different result."** It only knows the command's text. `apt-get update` and `curl …/latest` are cached until something above them changes.
+
+**"An ARG only affects the steps that mention it."** Every `RUN` after the declaration receives it as an environment variable, so every one of them misses when the value changes.
+
+**"Build arguments are a fine way to pass secrets."** Their values are recorded in the image history.
+
+**"CI uses my build cache."** Only if you export it and import it. A fresh runner starts empty.
+
+## Summary
+
+<FiveQuestions
+  problem="Rebuilding an image after a small change without redoing slow steps, such as installing dependencies, whose inputs didn't change."
+  sees="BuildKit lines saying CACHED or DONE with seconds, npm ci running again after a one-line change, slow context transfers, and CI builds that are never faster than the first one."
+  underneath="Each instruction is a step with a cache key: its parent's key plus the instruction, plus file checksums for COPY and ADD. RUN is keyed by its text, not its result. Once a step misses, every later step runs. COPY sees the whole build context unless .dockerignore excludes it, and ARG values feed every RUN that follows them."
+  breaks="COPY . . before the install, .git and node_modules in the context, an ARG with a changing value near the top, stale RUN apt-get update layers, secrets in build arguments, and CI runners with no cache."
+  misconception="That Docker rebuilds only changed files, that timestamps count, that the cache understands what a command does, that an ARG only affects steps that use it, that build args are safe for secrets, and that CI shares your laptop's cache."
+/>
+
+## Test yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Dockerfile A runs COPY . . and then RUN npm ci. You change one line in a source file. What runs again?",
+      options: ["Nothing", "COPY . . and npm ci", "Only COPY . .", "Only npm ci"],
+      answer: 1,
+      why: "COPY . . misses because a copied file changed, and every step after a miss runs again.",
+    },
+    {
+      q: "What is a COPY step's cache key built from?",
+      options: ["File timestamps", "The parent step's key, the instruction, and checksums of the copied files", "The image name", "The current date"],
+      answer: 1,
+      why: "That's why touch didn't invalidate it, and why changing content always does.",
+    },
+    {
+      q: "Why did an empty git commit re-run npm ci in Dockerfile A?",
+      options: ["Docker reads git history", "The commit changed files inside .git, which was in the build context, so COPY . . missed", "npm checks git", "It was a coincidence"],
+      answer: 1,
+      why: "COPY . . copies .git too, unless .dockerignore excludes it.",
+    },
+    {
+      q: "RUN date -u > /built-at was built at 21:53:10. You rebuild a minute later. What does the file say?",
+      options: ["The new time", "21:53:10: the step was cached, the command never ran again", "Nothing", "An error"],
+      answer: 1,
+      why: "RUN steps are keyed by their text and parent, not their output.",
+    },
+    {
+      q: "ARG GIT_SHA is declared at the top. CI passes a new value each build. What happens to RUN npm ci, which never uses it?",
+      options: ["It stays cached", "It runs again, because RUN steps receive build arguments as environment variables", "The build fails", "Only COPY steps rerun"],
+      answer: 1,
+      why: "We changed only the value: npm ci ran for 8.6 seconds while the COPY above it stayed cached.",
+    },
+    {
+      q: "What does RUN --mount=type=cache,target=/root/.npm npm ci give you?",
+      options: ["A smaller image", "npm's download cache kept between builds, outside the image, so reinstalls reuse downloads", "A cached npm ci step that never runs", "Offline builds"],
+      answer: 1,
+      why: "After adding a dependency, npm ci took 5.1 s with it and 16.1 s without.",
+    },
+    {
+      q: "Why are hosted CI builds often slow even with a well-ordered Dockerfile?",
+      options: ["CI machines are slow", "Each run starts on a fresh machine with an empty cache unless you export and import it", "BuildKit is disabled in CI", "CI ignores Dockerfiles"],
+      answer: 1,
+      why: "Use --cache-from/--cache-to, for example type=gha with mode=max.",
+    },
+    {
+      q: "Why shouldn't you pass a token with --build-arg?",
+      options: ["It's slow", "Build argument values are recorded in the image's history", "Docker rejects tokens", "It breaks caching"],
+      answer: 1,
+      why: "docker history showed our build argument's value in the RUN line. Use a secret mount.",
+    },
+  ]}
+/>
+
+## Interview questions you should be able to answer
+
+<Interview>
+<Question q="How does Docker's build cache decide whether to reuse a layer?">
+Each step's cache key combines its parent step's key with the instruction itself. For COPY and ADD it also includes checksums of the files being copied; for RUN, only the command text, not what it produces. If a stored result matches the key, the step is CACHED. Because each key includes the parent's, the first miss invalidates every later step.
+</Question>
+<Question q="How would you structure a Dockerfile for a Node.js service to make rebuilds fast?">
+Order steps from least to most frequently changed: base image, OS packages, then COPY package.json and the lockfile, then npm ci, then COPY the source, then the build step, then metadata like CMD and labels. Add a .dockerignore excluding node_modules, .git, build output and env files. Use a cache mount for npm's cache so dependency changes reuse downloads, and multi-stage builds so build tools don't ship.
+</Question>
+<Question q="CI rebuilds everything on every commit. What do you check?">
+Whether the runner has a cache at all: hosted runners are fresh, so the cache must be exported and imported, for example with buildx --cache-to/--cache-from type=gha,mode=max or a registry. Then the build log, to find the first non-cached step and what feeds it: an ARG with a per-commit value declared early, .git or other volatile files in the context, or COPY . . before the dependency install.
+</Question>
+<Question q="Why can a cached RUN apt-get update cause problems, and how do you avoid them?">
+The step is keyed only by its text, so the package index is frozen at whenever it was first built. A later apt-get install in another step may then install outdated versions or fail when the index references packages no longer on the mirror. Combine update and install in one RUN so they invalidate together, pin versions where it matters, and rebuild with --pull and --no-cache periodically to pick up security updates.
+</Question>
+<Question q="How do you use a secret, like a private registry token, during a build without leaking it?">
+Not with ARG or ENV: build argument values appear in the image history and ENV persists in the image. Use a BuildKit secret mount, RUN --mount=type=secret,id=npm_token,env=NPM_TOKEN npm ci, passing it with docker build --secret id=npm_token,env=NPM_TOKEN. The secret is available only to that RUN and isn't stored in any layer or in the cache key.
+</Question>
+<Question q="What's the difference between --no-cache and --pull?">
+--no-cache ignores the build cache, so every step runs again. --pull makes the builder check the registry for a newer version of the base image instead of using a local copy. For a truly fresh build, for example to pick up base image security patches, use both.
+</Question>
+</Interview>
+
+## What's next
+
+The cache makes builds fast, but it doesn't make images small. Our naive build of this same app weighed 1.7 GB, and deleting files in a later step made it 17 KB bigger. Next: **[Why Is Your Docker Image 1 GB?](/posts/why-your-docker-image-is-1gb/)**
+
+<Callout type="note" title="How we measured">
+Docker Desktop 4.94 on a Windows laptop, BuildKit 0.33.1. A security tool on this laptop intercepts HTTPS from containers, so our builds fetched npm packages through a local registry mirror over plain HTTP. That added one `ARG npm_config_registry` line to each Dockerfile, left out of the listings above, and makes our `npm ci` times faster than a cold internet download would be.
+</Callout>
+
+### Sources and further reading
+
+- Docker docs: [Docker build cache](https://docs.docker.com/build/cache/) and [Build cache invalidation](https://docs.docker.com/build/cache/invalidation/)
+- Docker docs: [Optimize cache usage in builds](https://docs.docker.com/build/cache/optimize/), including cache mounts
+- Docker docs: [Cache storage backends](https://docs.docker.com/build/cache/backends/), including the GitHub Actions cache and `mode=max`
+- Docker docs: [Dockerfile reference: ARG](https://docs.docker.com/reference/dockerfile/#arg), on build arguments and the cache, and [RUN --mount](https://docs.docker.com/reference/dockerfile/#run---mount)
+- Docker docs: [Build secrets](https://docs.docker.com/build/building/secrets/)
+- Docker docs: [.dockerignore files](https://docs.docker.com/build/concepts/context/#dockerignore-files)
