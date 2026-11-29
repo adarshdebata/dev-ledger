@@ -474,6 +474,22 @@ const MOTIFS: Record<Motif, React.ReactNode> = {
       <path d="M108 40 A20 7 0 0 0 148 40 M108 55 A20 7 0 0 0 148 55" strokeWidth="1.2" fill="none" className="stroke-teal-soft/60" />
     </>
   ),
+  // A compose file starts a database and an app; the app waits for the database's health line to go green.
+  compose: (
+    <>
+      <rect x="8" y="22" width="34" height="44" rx="5" strokeWidth="1.5" className="fill-card stroke-line-strong" />
+      {[30, 38, 46, 54].map((y, i) => (
+        <rect key={y} x="14" y={y} width={[20, 14, 18, 10][i]} height="3" rx="1.5" className="fill-line-strong" />
+      ))}
+      <path d="M44 34 H62 M44 56 H62" strokeWidth="1.6" strokeDasharray="3 3" className="thumb-flow stroke-accent-soft" />
+      <ellipse cx="84" cy="22" rx="18" ry="6" strokeWidth="1.5" className="fill-card stroke-teal-soft" />
+      <path d="M66 22 V42 A18 6 0 0 0 102 42 V22" strokeWidth="1.5" className="fill-card stroke-teal-soft" />
+      <rect x="66" y="56" width="36" height="22" rx="5" strokeWidth="1.5" className="fill-card stroke-accent-soft" />
+      <path d="M108 34 h8 l4 -8 l6 16 l4 -8 h16" strokeWidth="1.8" fill="none" strokeLinecap="round" strokeLinejoin="round" className="thumb-pulse stroke-ok" />
+      <path d="M108 67 H140" strokeWidth="1.6" strokeDasharray="3 4" className="stroke-line-strong" />
+      <path d="M134 62 l6 5 -6 5" strokeWidth="1.6" fill="none" strokeLinecap="round" strokeLinejoin="round" className="stroke-line-strong" />
+    </>
+  ),
   // A project, its packages, and the one shared store they all link into.
   deps: (
     <>
