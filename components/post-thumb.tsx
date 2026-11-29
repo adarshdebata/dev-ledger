@@ -327,6 +327,31 @@ const MOTIFS: Record<Motif, React.ReactNode> = {
       <path d="M78 81.5 V84 H80" strokeWidth="1.3" fill="none" strokeLinecap="round" className="stroke-accent-soft" />
     </>
   ),
+  // A command goes in, the image's layers stack up, and one process starts at the end.
+  run: (
+    <>
+      <rect x="8" y="34" width="40" height="32" rx="6" strokeWidth="1.5" className="fill-card stroke-line-strong" />
+      <path d="M15 45 l5 5 -5 5" strokeWidth="1.6" fill="none" strokeLinecap="round" strokeLinejoin="round" className="stroke-accent-soft" />
+      <rect x="24" y="53" width="15" height="3" rx="1.5" className="fill-line-strong" />
+      <path d="M50 50 H64" strokeWidth="1.8" strokeDasharray="4 3" className="thumb-flow stroke-accent-soft" />
+      {[0, 1, 2].map((i) => (
+        <rect
+          key={i}
+          x="68"
+          y={59 - i * 12}
+          width="38"
+          height="9"
+          rx="3"
+          strokeWidth="1.5"
+          className={`thumb-slide fill-card ${i === 2 ? "stroke-accent-soft" : "stroke-teal-soft"}`}
+          style={{ animationDelay: `${i * 0.14}s` }}
+        />
+      ))}
+      <path d="M108 50 H122" strokeWidth="1.8" strokeDasharray="4 3" className="thumb-flow stroke-accent-soft" />
+      <rect x="124" y="30" width="28" height="40" rx="6" strokeWidth="1.5" className="fill-card stroke-fg" />
+      <circle cx="138" cy="50" r="6" className="thumb-pulse fill-accent-soft" />
+    </>
+  ),
   // A project, its packages, and the one shared store they all link into.
   deps: (
     <>
