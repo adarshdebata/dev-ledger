@@ -171,6 +171,7 @@ export const weeks: Week[] = [
       {
         day: 6,
         title: "You Removed the Container. Where Did Your Data Go?",
+        slug: "where-did-your-container-data-go",
         about:
           "The writable layer that disappears with the container, volumes that outlive it and bind mounts that share your folders, and the permission and performance surprises of each.",
       },
