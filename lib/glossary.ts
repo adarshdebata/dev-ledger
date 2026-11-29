@@ -451,6 +451,162 @@ export const glossary = {
     term: "Revalidation",
     def: "Asking the server “has this changed since my copy?”, with If-None-Match or If-Modified-Since. If it hasn't, the answer is 304 Not Modified, with no body.",
   },
+  "container-image": {
+    term: "Container image",
+    def: "A read-only package of files, stored as layers, plus settings such as the command to run and the user to run it as. Every container starts from one.",
+  },
+  container: {
+    term: "Container",
+    def: "An ordinary Linux process (and its children) started from an image, with its own view of the machine and limits on what it may use. It lives exactly as long as its first process.",
+  },
+  "image-layer": {
+    term: "Layer",
+    def: "One archive of file changes in an image: files added, changed or deleted by one build step. Layers stack to form the container's filesystem, and identical layers are shared between images.",
+  },
+  digest: {
+    term: "Digest",
+    def: "A sha256 fingerprint of exact bytes, such as sha256:6a3df7…. A tag like latest can move to new content; a digest never can.",
+  },
+  "docker-daemon": {
+    term: "Docker daemon",
+    def: "dockerd, the background service that builds images and runs containers. The docker command is only a client that sends it API requests.",
+  },
+  "pid-1": {
+    term: "PID 1",
+    def: "The first process in a PID namespace: in a container, your main command. When it exits, the container stops, and the kernel ignores any signal PID 1 hasn't installed a handler for.",
+  },
+  "exit-code": {
+    term: "Exit code",
+    def: "The number a process returns when it ends. 0 means success. 128 plus a signal number means it was killed by that signal: 137 is SIGKILL (9), 143 is SIGTERM (15).",
+  },
+  sigterm: {
+    term: "SIGTERM",
+    def: "The polite signal asking a process to finish up and exit. docker stop sends it first, then SIGKILL, which can't be caught or ignored, when the grace period runs out.",
+  },
+  sbom: {
+    term: "SBOM",
+    def: "Software Bill of Materials: a machine-readable list of every package inside an image, often attached to the image as an attestation.",
+  },
+  namespace: {
+    term: "Namespace",
+    def: "A Linux kernel feature that gives a process its own copy of one kind of thing: process IDs, network interfaces, mounts, hostname. Processes in different namespaces see different worlds.",
+  },
+  cgroup: {
+    term: "cgroup",
+    def: "Control group: a Linux kernel feature that limits and counts the CPU, memory and other resources a group of processes may use. Docker's --memory and --cpus are cgroup settings.",
+  },
+  "user-namespace": {
+    term: "User namespace",
+    def: "A namespace that maps user IDs, so root inside can be an unprivileged user outside. Docker doesn't use one by default: uid 0 in a container is uid 0 on the host.",
+  },
+  "linux-capabilities": {
+    term: "Capabilities",
+    def: "Root's powers split into about forty separate permissions, such as changing file owners or binding low ports. Docker gives containers 14 of them by default.",
+  },
+  seccomp: {
+    term: "seccomp",
+    def: "A Linux filter on system calls. Docker's default profile blocks calls a normal app never needs, such as creating new user namespaces, even for root.",
+  },
+  "oom-kill": {
+    term: "OOM kill",
+    def: "Out Of Memory kill: the kernel ending a process because its cgroup reached its memory limit. The process gets SIGKILL, so it can't log anything first.",
+  },
+  "build-cache": {
+    term: "Build cache",
+    def: "The layers BuildKit kept from earlier builds, each filed under a key made from the step's instruction, its parent layer and, for COPY and ADD, the checksums of the files it copies.",
+  },
+  "build-context": {
+    term: "Build context",
+    def: "The files docker build sends to the builder, usually the folder you run it in, minus whatever .dockerignore excludes. COPY can only see these files.",
+  },
+  dockerignore: {
+    term: ".dockerignore",
+    def: "A file listing paths to leave out of the build context, like .gitignore for docker build. Excluded files are never sent and can never invalidate a COPY.",
+  },
+  "cache-mount": {
+    term: "Cache mount",
+    def: "RUN --mount=type=cache: a folder that BuildKit keeps between builds but never puts in the image, such as npm's download cache.",
+  },
+  "build-arg": {
+    term: "Build argument",
+    def: "An ARG value passed with --build-arg. RUN steps see it as an environment variable, changing it invalidates them, and it's recorded in the image's history.",
+  },
+  "base-image": {
+    term: "Base image",
+    def: "The image named in FROM. Everything in it ships in your image, used or not, so its size is the floor of yours.",
+  },
+  "multi-stage-build": {
+    term: "Multi-stage build",
+    def: "A Dockerfile with several FROM lines. Earlier stages build things; the final stage copies in only the results, leaving compilers and dev dependencies behind.",
+  },
+  distroless: {
+    term: "Distroless",
+    def: "Images that contain an app's runtime and the libraries it needs, with no shell and no package manager. Smaller and harder to break into, and harder to debug.",
+  },
+  musl: {
+    term: "musl",
+    def: "The C library Alpine uses instead of glibc. Programs compiled against one usually can't run on the other.",
+  },
+  whiteout: {
+    term: "Whiteout",
+    def: "A marker in a layer saying “this file is deleted”. It hides the file from the container, but the bytes still sit in the earlier layer and still ship.",
+  },
+  "bridge-network": {
+    term: "Bridge network",
+    def: "Docker's default kind of network: a virtual switch on the host that connects containers to each other and, through NAT, to the outside.",
+  },
+  veth: {
+    term: "veth pair",
+    def: "Two virtual network interfaces joined like the ends of a cable. Docker puts one end inside the container as eth0 and plugs the other into the bridge.",
+  },
+  nat: {
+    term: "NAT",
+    def: "Network Address Translation: rewriting a packet's address on the way through. Docker uses it to send container traffic out under the host's address, and to forward published ports in.",
+  },
+  "embedded-dns": {
+    term: "Embedded DNS",
+    def: "The DNS server Docker runs for user-defined networks, reached at 127.0.0.11 inside each container. It answers container and service names, and forwards everything else.",
+  },
+  "network-alias": {
+    term: "Network alias",
+    def: "An extra DNS name for a container on one network. Give several containers the same alias and the name returns all of their addresses.",
+  },
+  "writable-layer": {
+    term: "Writable layer",
+    def: "The thin layer on top of the image where a container's changes go. It survives stop and start, and is deleted with the container.",
+  },
+  volume: {
+    term: "Volume",
+    def: "Storage that Docker manages outside any container's layers, under /var/lib/docker/volumes. It outlives containers until you delete it.",
+  },
+  "bind-mount": {
+    term: "Bind mount",
+    def: "A folder from the host mounted into a container at a path. Both sides see the same files, and the host folder hides whatever the image had at that path.",
+  },
+  "anonymous-volume": {
+    term: "Anonymous volume",
+    def: "A volume Docker creates with a random 64-character name, for example for a VOLUME line in the image. Easy to lose track of, and it outlives the container unless you use --rm or -v.",
+  },
+  tmpfs: {
+    term: "tmpfs",
+    def: "A filesystem kept in memory. In a container, --tmpfs gives a fast scratch folder that disappears when the container stops.",
+  },
+  "container-healthcheck": {
+    term: "Healthcheck",
+    def: "A command Docker runs inside a container on a timer. Its exit code marks the container healthy or unhealthy; it's only as accurate as the command you choose.",
+  },
+  "compose-project": {
+    term: "Compose project",
+    def: "Everything one compose file creates, named after its folder unless you set -p: a network, volumes and containers called project-service-1, all labelled with the project name.",
+  },
+  "depends-on": {
+    term: "depends_on",
+    def: "Compose's start order. On its own it waits for the dependency's container to start; with condition: service_healthy it waits for its healthcheck to pass.",
+  },
+  "restart-policy": {
+    term: "Restart policy",
+    def: "What Docker does when a container's process exits: no, on-failure, always or unless-stopped. Handy for recovery, and good at hiding a crash loop.",
+  },
 } as const;
 
 export type GlossaryId = keyof typeof glossary;
