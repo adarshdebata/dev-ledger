@@ -3,6 +3,7 @@
 import dynamic from "next/dynamic";
 import { useEffect, useRef, useState } from "react";
 import type { FlowData } from "./flow-data";
+import type { StackData } from "./stack-data";
 
 function Placeholder({ label, className = "h-[34rem]" }: { label: string; className?: string }) {
   return (
@@ -233,6 +234,20 @@ export function FlowPlayer({ data }: { data: FlowData }) {
   return (
     <WhenNear label="request-flow player" className="h-[40rem]" media="(min-width: 48rem) and (prefers-reduced-motion: no-preference)">
       <Flow data={data} />
+    </WhenNear>
+  );
+}
+
+const Stack = dynamic(() => import("./stack-player"), {
+  ssr: false,
+  loading: () => <Placeholder label="step-by-step player" className="h-[40rem]" />,
+});
+
+/** Only for screens wide enough for it, and only when motion is welcome. The scenarios come from the page. */
+export function StackPlayer({ data }: { data: StackData }) {
+  return (
+    <WhenNear label="step-by-step player" className="h-[40rem]" media="(min-width: 48rem) and (prefers-reduced-motion: no-preference)">
+      <Stack data={data} />
     </WhenNear>
   );
 }
