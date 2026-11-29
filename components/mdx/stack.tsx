@@ -1,6 +1,6 @@
 import { inline } from "./inline";
 import { StackPlayer } from "./lazy";
-import type { StackData } from "./stack-data";
+import { ISOLATION, type StackData } from "./stack-data";
 
 /**
  * Stack scenarios. Laptops and tablets get the step-by-step player, wide on big screens;
@@ -61,3 +61,5 @@ function StackSteps({ data }: { data: StackData }) {
     </div>
   );
 }
+
+export const IsolationStack = () => <StackFigure data={ISOLATION} />;
