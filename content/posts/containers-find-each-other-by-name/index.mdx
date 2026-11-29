@@ -1,0 +1,309 @@
+---
+title: "Your Containers Find Each Other by Name. Who Answers?"
+subtitle: "Nothing in your container listens on port 53, yet every name lookup is answered there. We followed a lookup into Docker's own DNS, out through NAT to the internet, and to an address that changed hands."
+date: 2026-11-30
+series: 3
+roadmap: [51, 52, 54]
+tags: [docker, networking, dns, debugging]
+author: adarshdebata
+thumb: names
+summary: "Each container gets its own network namespace, joined to a bridge by a virtual cable. On a user-defined network, /etc/resolv.conf points to 127.0.0.11, and NAT rules inside the container send port 53 to a socket the Docker daemon opened there: Docker's DNS answers container names with a 600-second TTL and forwards the rest. On the default bridge, names don't resolve at all. Traffic to the internet is masqueraded behind the host's address, and a restarted container can come back with a different IP while its old one goes to someone else."
+---
+
+**You use it every day. But do you actually know what happens underneath?** [Week 1](/posts/127-0-0-1-vs-0-0-0-0/) showed that a container has its own network, with its own `127.0.0.1`. In [the isolation post](/posts/a-container-isnt-a-small-vm/) we saw why: a network namespace. Now the practical half. Your app connects to `db:5432` or `http://api/`, and it works. Something turned `api` into an address. What?
+
+## What you see
+
+- **It works in Compose and fails with plain `docker run`.** Two containers started without `--network`: `ping: bad address 'api-default'`. The same two on a network you created: they find each other.
+- **A resolver you never configured**: `/etc/resolv.conf` says `nameserver 127.0.0.11`.
+- **Containers that can't reach each other at all**, by name or by IP, though both are running.
+- **Works on the host, fails in the container**: `curl` on your laptop reaches an HTTPS API; inside a container, `SELF_SIGNED_CERT_IN_CHAIN`.
+
+<Predict
+  question="Inside a container on a user-defined network, /etc/resolv.conf says nameserver 127.0.0.11. What actually receives DNS queries sent to 127.0.0.11:53?"
+  options={[
+    "A DNS server that Docker adds to every image",
+    "Nothing on port 53: rules in the container send it to a random port, where the Docker daemon's own socket answers",
+    "Your laptop's DNS server, directly",
+    "The container's /etc/hosts file",
+  ]}
+  answer={1}
+>
+**The Docker daemon, on a random port.** Inside the container's network namespace, NAT rules rewrite port 53 to ports like `52797` (UDP) and `33365` (TCP). Those sockets were opened in the container's namespace by dockerd itself. We listed them with `ss`: they were there, in a container whose only process was nginx.
+</Predict>
+
+## What's underneath
+
+### A namespace and a virtual cable
+
+Every container gets its own network namespace: its own loopback, its own `eth0`, its own routing table. To connect it to anything, Docker creates a <Term id="veth">veth pair</Term>, two virtual interfaces joined like the ends of a cable. One end goes into the container as `eth0`; the other is plugged into a bridge on the host:
+
+```text title="inside a container on shopnet (real output)"
+$ ip addr show eth0
+2: eth0@if261: <BROADCAST,MULTICAST,UP,LOWER_UP>
+    inet 172.18.0.3/16 brd 172.18.255.255 scope global eth0
+$ ip route
+default via 172.18.0.1 dev eth0
+172.18.0.0/16 dev eth0 scope link  src 172.18.0.3
+```
+
+`@if261` is the index of the cable's other end. On the host side, every container's end is attached to its network's bridge, named after the network's ID:
+
+```text title="bridge link, in Docker's network namespace (real output, shortened)"
+263: veth0224ecd@services1: … master br-46b2c47dd6ac state forwarding
+264: veth5cb9212@services1: … master br-46b2c47dd6ac state forwarding
+246: veth5c66399@services1: … master docker0 state forwarding
+```
+
+A <Term id="bridge-network">bridge network</Term> is a virtual switch. `br-46b2c47dd6ac` is the network we created, `shopnet` (its ID starts `46b2c47dd6ac`); `docker0` is the default bridge every container joins when you don't say otherwise. The gateway, `172.18.0.1`, is the bridge's own address on the host.
+
+### The default bridge and your own network aren't the same
+
+Docker treats the two very differently:
+
+| | Default bridge (`docker0`) | A network you create |
+| --- | --- | --- |
+| How you get on it | `docker run` with no `--network` | `docker network create`, or Compose's default network |
+| `/etc/resolv.conf` | A copy of the host's: `nameserver 192.168.65.7` | `nameserver 127.0.0.11` |
+| Container names resolve? | No: `ping: bad address 'api-default'` | Yes, plus any aliases |
+| Isolation | Every unattached container shares it | Only containers you attach |
+
+That table is the answer to "works in Compose, fails with `docker run`": Compose always creates a network for your project; plain `docker run` puts containers on the default bridge, where names were only ever resolvable through the old `--link` flag.
+
+### Who answers 127.0.0.11
+
+On a user-defined network, Docker rewrites the container's resolver:
+
+```text title="/etc/resolv.conf on shopnet (real output)"
+# Generated by Docker Engine.
+nameserver 127.0.0.11
+options ndots:0
+
+# Based on host file: '/etc/resolv.conf' (internal resolver)
+# ExtServers: [host(192.168.65.7)]
+```
+
+`127.0.0.11` is on the container's loopback, so the question never leaves the container's namespace. We listed the NAT rules inside it, and the sockets:
+
+```text title="inside api's network namespace (real output)"
+-A OUTPUT -d 127.0.0.11/32 -j DOCKER_OUTPUT
+-A DOCKER_OUTPUT -d 127.0.0.11/32 -p tcp -m tcp --dport 53 -j DNAT --to-destination 127.0.0.11:33365
+-A DOCKER_OUTPUT -d 127.0.0.11/32 -p udp -m udp --dport 53 -j DNAT --to-destination 127.0.0.11:52797
+-A DOCKER_POSTROUTING -s 127.0.0.11/32 -p udp -m udp --sport 52797 -j SNAT --to-source :53
+
+udp   UNCONN  127.0.0.11:52797
+tcp   LISTEN  127.0.0.11:33365
+tcp   LISTEN  0.0.0.0:80
+```
+
+Port 80 is nginx. The other two belong to no process in the container: the Docker daemon opened them inside the container's namespace when it set the container up. That's Docker's <Term id="embedded-dns">embedded DNS</Term>. It answers names of containers on the networks this container belongs to, from its own records, and forwards everything else to the servers listed under `ExtServers`, the host's.
+
+```text title="dig api, from a container on shopnet (real output)"
+;; ANSWER SECTION:
+api.            600   IN   A   172.18.0.2
+;; Query time: 0 msec
+;; SERVER: 127.0.0.11#53(127.0.0.11) (UDP)
+```
+
+Note the TTL: **600 seconds**. Press **Next** to follow a name, then try the other scenarios:
+
+<DnsFlow />
+
+### Names, aliases and "round robin"
+
+A container answers to its name and to any <Term id="network-alias">network alias</Term> you give it; Compose adds the service name as an alias. Give two containers the same alias and the name returns both addresses. We asked four times for an alias shared by two containers:
+
+```text title="dig +short orders, four times (real output)"
+172.18.0.3 172.18.0.4
+172.18.0.3 172.18.0.4
+172.18.0.4 172.18.0.3
+172.18.0.4 172.18.0.3
+```
+
+The order rotates, which is DNS round robin. It isn't load balancing: most clients take the first address and keep it, and `getent hosts orders` (what most apps call) returned just one address each time. Long-lived connections and pools stay on whichever replica they got, the same pinning [the load balancer post](/posts/load-balancer-one-busy-server/) measured.
+
+### Networks are walls
+
+A container on another network, `othernet`, couldn't resolve `api` (`ping: bad address 'api'`), and couldn't reach its IP either: `wget: download timed out`. Each user-defined network is isolated from the others. To let one container talk to two networks, attach it to both: `docker network connect othernet api`. After that, from `othernet`, `api` resolved to its address there, `172.19.0.2`, and answered. A container on two networks has two addresses, one per network, and Docker's DNS gives each network the right one.
+
+### Getting out: one NAT rule
+
+`172.18.0.3` is a private address; no reply from the internet could find its way back to it. So when a packet from `shopnet` leaves through anything other than its own bridge, Docker's NAT rule rewrites the source to the host's own address:
+
+```text title="iptables -t nat -S, in Docker's network namespace (real output, shortened)"
+-A POSTROUTING -s 172.18.0.0/16 ! -o br-46b2c47dd6ac -j MASQUERADE
+-A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE
+-A DOCKER -p tcp -m tcp --dport 18080 -j DNAT --to-destination 172.17.0.2:80
+```
+
+That first line is the whole of "containers have internet access". The last line is the other direction: the published port from [the first post](/posts/you-typed-docker-run/), `-p 18080:80`, rewriting connections to port 18080 toward the container's address. Docker Desktop adds one more name, `host.docker.internal`, which resolved to `192.168.65.254` and reaches your laptop itself.
+
+### When the host gets out and the container doesn't
+
+On our laptop, plain HTTP from a container worked (`<title>Example Domain</title>`), and HTTPS failed:
+
+```text title="the same container, HTTPS (real output)"
+fetch failed: SELF_SIGNED_CERT_IN_CHAIN - self-signed certificate in certificate chain
+```
+
+A security product on this laptop intercepts HTTPS and re-signs it with its own certificate authority. The host trusts that authority, because it was installed into Windows' certificate store. A container doesn't: it has its own CA bundle, from its image. Corporate laptops and CI runners behind inspecting proxies hit this constantly. The fix is to trust the extra authority explicitly, by adding its certificate to the image's store or pointing `NODE_EXTRA_CA_CERTS` at it. Never set `NODE_TLS_REJECT_UNAUTHORIZED=0`, which turns verification off for every connection.
+
+### Restarted containers can change address
+
+Addresses are handed out from the network's range and handed out again when freed. We stopped `api` (at `172.18.0.2`), started another container on the same network, which was given `172.18.0.2`, then started `api` again: it came back as `172.18.0.5`. DNS followed at once. Anything that had cached the old address now reached a different container.
+
+That's the stale-address 502 from [the reverse proxy post](/posts/502-bad-gateway/), with a worse twist: the old address doesn't always refuse; it can answer as the wrong service. Connect by name, resolve at request time (Nginx's `resolver 127.0.0.11` plus a variable in `proxy_pass`), and remember that the 600-second TTL invites clients to cache.
+
+<Callout type="story" title="Think of it like this">
+An office building with an internal phone system. Each office has an extension (its IP), and the receptionist (Docker's DNS) knows everyone's name: dial "api" and you're put through. Offices on different floors, different networks, can't call each other unless someone has a phone on both. Calls to the outside go through the switchboard, which shows the company's main number (NAT). And when someone moves offices, their extension changes; people who dial the name get through, and people who saved the old extension reach whoever sits there now.
+</Callout>
+
+## What breaks
+
+| What you see | What's really happening | Fix |
+| --- | --- | --- |
+| `bad address 'api'` with plain `docker run` | Containers on the default bridge get no name resolution | `docker network create` and `--network`, or use Compose |
+| Name resolves, connection refused | The service listens on 127.0.0.1 inside its container | Listen on 0.0.0.0 ([why](/posts/127-0-0-1-vs-0-0-0-0/)) |
+| `bad address` or timeouts between two running containers | They're on different networks | Put them on one network, or `docker network connect` |
+| `ECONNREFUSED` to `localhost:5432` from the app | `localhost` is the app's own container | Connect to the service name, or `host.docker.internal` for the host |
+| Requests reach the wrong container, or 502 after a restart | A cached IP that was reassigned | Resolve per request; reload the proxy; connect by name |
+| One replica gets all the traffic behind an alias | Clients take the first DNS answer and keep connections | A real load balancer, or client-side balancing |
+| `SELF_SIGNED_CERT_IN_CHAIN` only inside containers | An inspecting proxy's CA is trusted by the host, not the image | Add the CA to the image or `NODE_EXTRA_CA_CERTS`; never disable verification |
+
+## Field notes: debugging "can't reach the other container"
+
+<Steps>
+<Step title="Check which networks each container is on">
+`docker inspect <name> --format '{{json .NetworkSettings.Networks}}'` lists each network with the container's address in it. Two containers must share a network to talk.
+</Step>
+<Step title="Test from inside, on the same network">
+`docker run --rm --network <net> alpine nslookup api` and `… wget -qO- http://api:3000/`. Testing from your laptop tests a different network.
+</Step>
+<Step title="Read the resolver Docker gave you">
+`docker exec <name> cat /etc/resolv.conf`. `127.0.0.11` means Docker's DNS; anything else means the default bridge or a custom `--dns`, and container names won't resolve.
+</Step>
+<Step title="Separate the name from the port">
+If the name resolves but the connection fails, it's not DNS. Check the service listens on `0.0.0.0` and the right port: `docker exec api netstat -tln` or `ss -ltn` where available.
+</Step>
+<Step title="Look for cached addresses">
+Compare what DNS says now (`dig +short api`) with the address in your proxy's or client's error message. If they differ, something cached the old one.
+</Step>
+<Step title="For outbound failures, check DNS, then TLS">
+`nslookup example.com` inside the container, then plain HTTP, then HTTPS. A certificate error that only happens in containers points at a CA the host trusts and the image doesn't.
+</Step>
+</Steps>
+
+## What developers often get wrong
+
+**"Containers can always reach each other by name."** Only on user-defined networks. The default bridge has no name resolution.
+
+**"Docker's DNS is a server running in my container."** Nothing in the container listens on port 53. NAT rules send it to a socket the Docker daemon opened there.
+
+**"An alias with two replicas is load balancing."** It's two DNS answers in rotating order. Clients pick one and stay.
+
+**"A container keeps its IP."** Restarts can change it, and a freed address can go to another container.
+
+**"If the host can reach it, the container can."** Different network namespace, different resolver, different CA store.
+
+**"`-p` is needed for containers to talk to each other."** Publishing is for reaching a container from outside Docker. On a shared network, every port is reachable.
+
+## Summary
+
+<FiveQuestions
+  problem="Letting containers find and reach each other by stable names while their addresses change, keeping unrelated groups apart, and giving them a way out to the internet."
+  sees="bad address on the default bridge, nameserver 127.0.0.11 in resolv.conf, timeouts between containers on different networks, 502s or wrong services after restarts, and TLS errors only inside containers."
+  underneath="Each container has a network namespace, joined to a bridge by a veth pair. On user-defined networks, NAT rules inside the container send port 53 to sockets dockerd opened there; Docker's DNS answers container names and aliases with a 600-second TTL and forwards the rest to the host's resolver. Outbound traffic is masqueraded behind the host; published ports are DNAT rules."
+  breaks="Containers on the default bridge, services listening on 127.0.0.1, containers on different networks, cached IPs after restarts, alias round robin mistaken for load balancing, and missing CA certificates behind inspecting proxies."
+  misconception="That names always work, that a DNS server runs in each container, that aliases balance load, that IPs are stable, that the container sees what the host sees, and that -p is needed between containers."
+/>
+
+## Test yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Two containers are started with plain docker run (no --network). Can one ping the other by name?",
+      options: ["Yes, always", "No: the default bridge has no name resolution", "Only with -p", "Only if both use Alpine"],
+      answer: 1,
+      why: "We got ping: bad address 'api-default'. User-defined networks get Docker's embedded DNS.",
+    },
+    {
+      q: "On a user-defined network, what listens on 127.0.0.11:53 inside the container?",
+      options: ["A DNS server in the image", "Nothing: NAT rules send it to sockets the Docker daemon opened in the container's namespace", "systemd-resolved", "The host's router"],
+      answer: 1,
+      why: "DNAT to 127.0.0.11:52797 (UDP) and :33365 (TCP); ss showed those sockets in a container running only nginx.",
+    },
+    {
+      q: "What TTL did Docker's DNS give the answer for a container name?",
+      options: ["0 seconds", "30 seconds", "600 seconds", "1 day"],
+      answer: 2,
+      why: "api. 600 IN A 172.18.0.2. Clients that honour it can cache an address for ten minutes.",
+    },
+    {
+      q: "Two containers share the alias orders. What does a typical client do?",
+      options: ["Spread requests evenly", "Take the first address from the rotating answer and keep using it", "Fail", "Pick the least busy one"],
+      answer: 1,
+      why: "DNS round robin only rotates the order; getent hosts returned a single address each time.",
+    },
+    {
+      q: "How does a container on 172.18.0.3 get replies from the internet?",
+      options: ["The internet routes to 172.18.0.3", "A MASQUERADE rule rewrites its source to the host's address, and replies are translated back", "Docker opens a VPN", "It can't"],
+      answer: 1,
+      why: "-A POSTROUTING -s 172.18.0.0/16 ! -o br-46b2c47dd6ac -j MASQUERADE.",
+    },
+    {
+      q: "api was restarted and came back with a new address. A proxy still uses the old one. What can happen?",
+      options: ["Nothing; Docker forwards it", "Connections fail, or reach another container that was given the old address", "DNS stops working", "The proxy updates itself"],
+      answer: 1,
+      why: "In our test, another container took 172.18.0.2 and api returned as 172.18.0.5.",
+    },
+    {
+      q: "HTTPS works on your laptop but fails in a container with SELF_SIGNED_CERT_IN_CHAIN. What's the likely cause?",
+      options: ["Docker blocks HTTPS", "An inspecting proxy's CA is trusted by the host but not by the container's own CA store", "DNS is broken", "The port isn't published"],
+      answer: 1,
+      why: "Add that CA to the image or use NODE_EXTRA_CA_CERTS. Never disable verification.",
+    },
+    {
+      q: "Two containers on the same user-defined network: does one need -p to reach the other's port 3000?",
+      options: ["Yes", "No: on a shared network every port is reachable; -p is for access from outside Docker", "Only for TCP", "Only on Windows"],
+      answer: 1,
+      why: "Publishing creates a DNAT rule from the host. Container-to-container traffic crosses the bridge directly.",
+    },
+  ]}
+/>
+
+## Interview questions you should be able to answer
+
+<Interview>
+<Question q="How does service discovery work between Docker containers?">
+On user-defined networks, Docker runs an embedded DNS server reachable at 127.0.0.11 inside each container: the container's resolv.conf points there, and NAT rules in its network namespace redirect port 53 to sockets the daemon listens on. It resolves container names, service names in Compose, and network aliases to addresses on the shared networks, and forwards other queries to the host's resolvers. The default bridge network doesn't get this; containers there only resolve external names.
+</Question>
+<Question q="What is a veth pair, and how does a container's packet reach another container?">
+A veth pair is two virtual interfaces connected back to back. Docker places one in the container's network namespace as eth0 and attaches the other to a Linux bridge on the host. A packet from one container leaves through its eth0, appears on the bridge, and the bridge forwards it to the port of the destination container's veth, all within the host, without NAT.
+</Question>
+<Question q="How do containers reach the internet, and how do published ports work?">
+Outbound, Docker adds a MASQUERADE rule so packets from the network's subnet leaving through another interface get the host's address, with connection tracking translating replies back. Inbound, -p host:container creates a DNAT rule that rewrites connections to the host port toward the container's address and port, plus a userland proxy in some cases.
+</Question>
+<Question q="A service can't reach another container by name. How do you debug it?">
+Check both are on the same user-defined network with docker inspect. From a container on that network, test resolution with nslookup or getent and the connection with wget or nc. If resolution fails, check resolv.conf for 127.0.0.11 and the container's name or alias. If it resolves but refuses, the service is probably listening on 127.0.0.1 or another port. If it worked before a restart, look for a cached stale IP.
+</Question>
+<Question q="Why can relying on container IP addresses cause outages?">
+Addresses are dynamically assigned from the network's pool and can change whenever a container is recreated or restarted, and a freed address can be given to a different container. Clients that resolve once at startup, like some proxy configs and connection pools, keep sending to the old address, getting refusals or, worse, reaching the wrong service. Use names, resolve per request or with a short cache, and reload on topology changes.
+</Question>
+<Question q="Does a DNS alias with several containers give you load balancing?">
+Not really. Docker returns all addresses in a rotating order, which is DNS round robin. Most clients pick the first and keep using it, and keep-alive connections pin traffic further, so distribution is uneven. For real balancing, put a load balancer or service mesh in front, or use client-side balancing that re-resolves.
+</Question>
+</Interview>
+
+## What's next
+
+Containers can find each other and the outside world. Now the question everyone asks after their first `docker rm`: you removed a database container, and the data went with it. Or did it? Next: **[You Removed the Container. Where Did Your Data Go?](/posts/where-did-your-container-data-go/)**
+
+### Sources and further reading
+
+- Docker docs: [Networking overview](https://docs.docker.com/engine/network/) and [Bridge network driver](https://docs.docker.com/engine/network/drivers/bridge/), including the default bridge's differences
+- Docker docs: [Container networking: DNS services](https://docs.docker.com/engine/network/#dns-services), on the embedded DNS server at 127.0.0.11
+- Docker docs: [Port publishing and mapping](https://docs.docker.com/engine/network/port-publishing/) and [Packet filtering and firewalls](https://docs.docker.com/engine/network/packet-filtering-firewalls/)
+- Linux man pages: [veth(4)](https://man7.org/linux/man-pages/man4/veth.4.html)
+- Node.js docs: [NODE_EXTRA_CA_CERTS](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)
+- Docker Desktop docs: [Networking](https://docs.docker.com/desktop/features/networking/), including host.docker.internal
