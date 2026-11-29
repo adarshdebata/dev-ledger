@@ -143,6 +143,7 @@ export const weeks: Week[] = [
       {
         day: 2,
         title: "A Container Isn't a Small VM. So What Is It?",
+        slug: "a-container-isnt-a-small-vm",
         about:
           "Namespaces decide what a process can see, cgroups decide how much it can use. Why your container shows up in the host's process list, what OOMKilled means, and what isolation you really get.",
       },

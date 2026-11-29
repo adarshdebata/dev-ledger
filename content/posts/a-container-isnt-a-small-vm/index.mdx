@@ -1,0 +1,298 @@
+---
+title: "A Container Isn't a Small VM. So What Is It?"
+subtitle: "Same kernel, separate views, enforced limits. We read the namespaces of two running containers, ran one out of memory on purpose, and listed what root inside can and can't do."
+date: 2026-11-30
+series: 3
+roadmap: [42, 49, 50, 60]
+tags: [docker, containers, linux, security, debugging]
+author: adarshdebata
+thumb: isolate
+summary: "A container is an ordinary Linux process that the kernel shows a private view of the machine (namespaces) and holds to limits (cgroups). Every container shares the host's kernel, and by default its user IDs too, so root inside is root outside, trimmed to 14 capabilities. Limits are enforced but not announced: free and os.totalmem report the whole machine, Node 24 sized its heap above a 256 MB limit, and the kernel killed it with exit code 137 and no error in the logs."
+---
+
+**You use it every day. But do you actually know what happens underneath?** In [the last post](/posts/you-typed-docker-run/) runc set up a container and started nginx as PID 1, and the VM's process table listed that same nginx as PID 494, between dockerd and everything else. So a container is a process. Then what makes it feel like a separate machine, and where does that feeling stop?
+
+Most of us picked up the picture "a container is a lightweight VM" on day one. It's a useful picture until something breaks along the line where it's wrong, and then it's the reason the bug makes no sense.
+
+## What you see
+
+- **The same kernel everywhere.** An Alpine image, a Debian image and nginx all report one kernel version: the machine's.
+- **A container that "has" the whole machine's memory.** Started with `--memory 64m`, `free -m` inside says 3835 MB total.
+- **A crash with no error.** The app's last log line is ordinary, then nothing. `docker inspect` says `OOMKilled: true`, exit code 137.
+- **Root that can't do root things**: `ip: RTNETLINK answers: Operation not permitted`, `mount: permission denied (are you root?)`.
+
+<Predict
+  question="We started a container with --memory 64m and ran free -m inside it. What total did it report?"
+  options={[
+    "64 MB: the container's limit",
+    "3835 MB: all of the machine's memory",
+    "0: free doesn't work in containers",
+    "128 MB: the limit plus swap",
+  ]}
+  answer={1}
+>
+**3835 MB, the whole VM.** `free` reads `/proc/meminfo`, which reports the kernel's memory, and there's only one kernel. The limit is real, enforced by a cgroup, but nothing in the classic tools mentions it. A program that sizes its caches or its heap from "total memory" sizes them for a machine it isn't allowed to use, and finds out when the kernel kills it.
+</Predict>
+
+## What's underneath
+
+### One kernel, many views
+
+A virtual machine emulates hardware and boots its own kernel. A container doesn't boot anything: it's a process the host's kernel starts, like any other. We asked three images which kernel they run:
+
+```text title="uname -r in three images (real output)"
+$ docker run --rm alpine uname -r
+5.15.153.1-microsoft-standard-WSL2
+$ docker run --rm node:24-slim uname -r
+5.15.153.1-microsoft-standard-WSL2
+$ docker run --rm nginx:alpine uname -r
+5.15.153.1-microsoft-standard-WSL2
+```
+
+Each brings its own userland: `/etc/os-release` says Alpine Linux v3.24 in one and Debian 12 in another. The libraries, the shell, the package manager all differ. The kernel is the same one, and here it's the kernel of the single VM Docker Desktop runs. A container started a second earlier even reported `/proc/uptime` as 1308 seconds: the kernel's uptime, not its own.
+
+What makes the process feel separate is two kernel features: **namespaces** decide what it can see, **cgroups** decide how much it can use.
+
+### Namespaces: what a process can see
+
+A <Term id="namespace">namespace</Term> gives a process its own copy of one kind of thing. runc creates a set of them for each container. We started two containers at the same time and read the namespace IDs each one belongs to:
+
+| Namespace | Separates | Container A | Container B |
+| --- | --- | --- | --- |
+| pid | Process IDs: your command is PID 1 | 4026532596 | 4026532708 |
+| net | Interfaces, addresses, ports, routes | 4026532597 | 4026532709 |
+| mnt | The filesystem tree | 4026532593 | 4026532705 |
+| uts | Hostname | 4026532594 | 4026532706 |
+| ipc | Shared memory, message queues | 4026532595 | 4026532707 |
+| **user** | **User and group IDs** | **4026531837** | **4026531837** |
+| cgroup | The view of the cgroup tree | 4026531835 | 4026531835 |
+
+Five private copies each, and two shared. The cgroup namespace is shared because this machine runs the older cgroup v1, where Docker keeps the host's view by default; on cgroup v2 hosts each container gets its own. The user namespace is the one that matters.
+
+### The one Docker doesn't separate: users
+
+`4026531837` isn't a random number. It's the fixed ID the kernel gives the very first <Term id="user-namespace">user namespace</Term>, the host's own. Both containers live in it, and the mapping inside proves what that means:
+
+```text title="inside a default container (real output)"
+$ cat /proc/self/uid_map
+         0          0 4294967295
+$ id
+uid=0(root) gid=0(root)
+```
+
+User 0 inside is user 0 outside, and so on for every ID. The [docker run post](/posts/you-typed-docker-run/) caught this from the other side: `docker top` listed nginx's workers as `statd`, because uid 101 is `nginx` in the container's `/etc/passwd` and `statd` in the VM's. Names are per filesystem; numbers are global. So a file a container writes as root into a host folder is owned by root on the host, and root inside the container is the host's root, held back only by the restrictions further down. Docker can map users with a user namespace (`userns-remap`, or rootless mode), but it doesn't by default.
+
+Press **Next** to switch the namespaces on one at a time, then try the other scenarios at the top:
+
+<IsolationStack />
+
+### cgroups: how much it can use
+
+A <Term id="cgroup">cgroup</Term> is a group of processes the kernel counts and limits. Docker creates one per container, and the flags you know are cgroup settings:
+
+```text title="cgroup files inside a container, cgroup v1 (real output)"
+$ docker run --rm alpine cat /sys/fs/cgroup/memory/memory.limit_in_bytes
+9223372036854771712
+$ docker run --rm --memory 64m alpine cat /sys/fs/cgroup/memory/memory.limit_in_bytes
+67108864
+$ docker run --rm --cpus 0.5 alpine cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us /sys/fs/cgroup/cpu/cpu.cfs_period_us
+50000
+100000
+```
+
+The huge number means "no limit". `--cpus 0.5` doesn't give the container half a CPU: it gives it 50 ms of CPU time per 100 ms period, on any of the machine's CPUs. Run a busy loop for three seconds and the kernel's own counters show the price: throttled in 30 of 33 periods, 1.49 seconds spent waiting. On most current Linux servers, which use cgroup v2, the same settings live in `memory.max` and `cpu.max`; this laptop's Docker Desktop still runs cgroup v1, and `docker info` warns that support for it will be removed by May 2029.
+
+### Limits are enforced, not announced
+
+Here is the dangerous part. A cgroup limit is a wall the process walks into, not a number it's told:
+
+| Inside a container with `--memory 256m --cpus 1` | Reported |
+| --- | --- |
+| `free -m` total, and `os.totalmem()` in Node.js | 3835 MB: the whole VM |
+| `process.constrainedMemory()` in Node.js 24 | 256 MB: the cgroup limit |
+| V8's heap limit, chosen by Node | 259 MB |
+| `nproc`, `os.availableParallelism()` | 8, with `--cpus 1` |
+| `nproc` with `--cpuset-cpus 0` instead | 1 |
+
+Node 24 does read the cgroup, but its heap limit came out at 259 MB, larger than the container. So we grew a JavaScript array in that container. V8 never got to complain: the process's last line was `heapUsed 166MB rss 230MB`, then the kernel's <Term id="oom-kill">OOM killer</Term> sent SIGKILL. Exit code 137, `OOMKilled: true`, nothing in the logs. Docker's event log is the only witness: `create · attach · start · oom · die exitCode=137`.
+
+With `--max-old-space-size=160`, V8 hit its own limit first and printed `FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory`, a line you can actually find. The exit code was 139, not the 134 you'd expect from an abort; Node was [PID 1](/posts/you-typed-docker-run/), which ignored its own abort signal, so the C library fell back to crashing. With `--init` it was 134. The same trap catches thread pools: a runtime that sees 8 CPUs under `--cpus 1` starts 8 workers and spends its quota fighting over one CPU's worth of time.
+
+### Root, trimmed
+
+If root inside is root outside, what stops a container from taking over the host? Three layers of trimming:
+
+- **<Term id="linux-capabilities">Capabilities</Term>.** Root's powers come as about 40 separate capabilities. A default container keeps 14: `chown, dac_override, fowner, fsetid, kill, setgid, setuid, setpcap, net_bind_service, net_raw, sys_chroot, mknod, audit_write, setfcap`. Its `CapEff` mask is `00000000a80425fb`.
+- **<Term id="seccomp">seccomp</Term>.** A filter on system calls. Docker's default profile blocks calls apps don't need, which is why `unshare --user` failed even for root.
+- **Read-only kernel settings.** `/proc/sys` is mounted read-only, so `sysctl -w` fails with `Read-only file system`.
+
+Every one of these failed as root in a default container: `ip link add` (`Operation not permitted`), `mount -t tmpfs` (`permission denied`), `date -s` (`can't set date: Operation not permitted`), `unshare --user` and `sysctl -w`. `--privileged` puts all 41 capabilities back (mask `000001ffffffffff`), gives access to every device and turns seccomp off: root in that container can change the kernel every other container uses. Mounting `/var/run/docker.sock` is the same thing in disguise, because whoever can reach the socket can start a privileged container.
+
+And the kernel itself is shared. A kernel bug is a bug in every container's isolation at once, and the runtime is part of the wall too: runc's "Leaky Vessels" vulnerability (CVE-2024-21626) let a crafted image escape to the host until runc 1.1.12. That's the real line between the two technologies: a VM's boundary is a hypervisor and virtual hardware; a container's is the Linux kernel's own rules.
+
+### So, VM or not?
+
+| | Virtual machine | Container |
+| --- | --- | --- |
+| Kernel | Its own, booted | The host's, shared |
+| Starts | A whole OS boots | One process starts |
+| Idle memory | The guest OS's, hundreds of MB | The process's: 352 KiB for an idle `sleep`, 10 MiB for an idle Node.js |
+| Boundary | Hypervisor and virtual hardware | Namespaces, cgroups, capabilities, seccomp |
+| Root inside | Root of the guest only | Root of the host unless users are remapped, minus capabilities |
+| Different OS inside | Yes: Windows in Linux, anything | No: Linux containers need a Linux kernel |
+
+That last row is why Docker Desktop exists. A Mac or Windows laptop has no Linux kernel, so Docker Desktop runs **one** Linux VM, the `microsoft-standard-WSL2` kernel in our outputs, and every container shares it. The VM is real; it's just not one per container.
+
+<Callout type="story" title="Think of it like this">
+An apartment building. Each flat has its own door number, its own mailbox, its own front-door key: that's the namespaces. The building meters each flat's electricity and trips the breaker of any flat that overdraws: that's the cgroups, and the breaker doesn't phone ahead. But every flat shares the same foundations, pipes and wiring, the kernel. And unless the landlord issued separate keys, the superintendent's master key works on every door in the building: that's root without a user namespace.
+</Callout>
+
+## What breaks
+
+| What you see | What's really happening | Fix |
+| --- | --- | --- |
+| Exit 137, `OOMKilled: true`, no error in the logs | The cgroup hit its memory limit and the kernel sent SIGKILL | Raise the limit, or fix the memory use; check `docker inspect` and `docker events` for `oom` |
+| Node killed in a small container with no "heap out of memory" message | V8's heap limit was larger than the container's | `--max-old-space-size` at roughly 75% of the limit |
+| Slow responses under load with `--cpus` set | CPU throttling: the quota runs out early in each period | Fewer threads or workers, a higher quota, or `--cpuset-cpus` |
+| A runtime starts 8 workers in a 1-CPU container | It counts CPUs, and `--cpus` doesn't change the count | Set the worker count explicitly from the limit |
+| `Operation not permitted` from `ip`, `mount`, `sysctl` as root | Missing capabilities, seccomp, read-only `/proc/sys` | Add the one capability you need with `--cap-add`, never `--privileged` by habit |
+| Files created by the container are owned by root on the host | No user namespace: uid 0 inside is uid 0 outside | Run as a non-root user (`USER` in the Dockerfile, `--user`), or remap users |
+| An app needs a newer kernel feature than the host has | Containers can't bring their own kernel | Upgrade the host kernel, or use a VM |
+
+## Field notes: is it the limit, or the app?
+
+<Steps>
+<Step title="Ask Docker how the container died">
+`docker inspect <name> --format '{{.State.OOMKilled}} {{.State.ExitCode}}'`. `true 137` is the kernel's OOM killer. `false 137` is a SIGKILL from somewhere else: `docker kill`, or the end of a stop grace period.
+</Step>
+<Step title="Watch usage against the limit">
+`docker stats` shows memory used against the limit, and CPU. Without a limit, the "LIMIT" column is the whole machine: 3.745 GiB on this laptop.
+</Step>
+<Step title="Read the cgroup files directly">
+cgroup v1: `/sys/fs/cgroup/memory/memory.limit_in_bytes`, `/sys/fs/cgroup/cpu/cpu.stat`. cgroup v2: `/sys/fs/cgroup/memory.max`, `/sys/fs/cgroup/memory.events` (with an `oom_kill` counter), `/sys/fs/cgroup/cpu.stat` (with `nr_throttled`).
+</Step>
+<Step title="Check what your runtime believes">
+For Node: `node -p "process.constrainedMemory()/2**20"` and `node -p "v8.getHeapStatistics().heap_size_limit/2**20"`. If the heap limit is at or above the container limit, the kernel will kill the process before V8 can report anything.
+</Step>
+<Step title="Leave headroom on purpose">
+Heap is not the whole process: buffers, native code and threads live outside it. Give the heap about three quarters of the limit, and size thread pools from the CPU quota, not the CPU count.
+</Step>
+<Step title="Take away what you don't need">
+`USER` a non-root user in the Dockerfile, `--cap-drop ALL` plus the few capabilities you need, `--read-only` with a `--tmpfs` for scratch space, `--security-opt no-new-privileges`. Never mount the Docker socket into something that faces the internet.
+</Step>
+</Steps>
+
+## What developers often get wrong
+
+**"A container is a lightweight VM."** It's a process with private views and enforced limits, sharing the host's kernel.
+
+**"Each container runs its own Linux."** Each brings its own files. There's one kernel, and `uname -r` is the same in all of them.
+
+**"`free` shows the container's memory."** It shows the machine's. The limit is in the cgroup, and only tools that read it know about it.
+
+**"`--cpus 2` gives the container two CPUs."** It gives a time quota usable on any CPU. `nproc` still sees all of them.
+
+**"Root in a container is harmless."** It's the host's root with fewer powers. Mount the wrong thing, add the wrong capability, or run `--privileged`, and the difference disappears.
+
+**"Containers are as isolated as VMs."** The boundary is the kernel itself. That's usually enough for your own services, and the reason untrusted code gets a VM, or a sandbox like gVisor, as well.
+
+## Summary
+
+<FiveQuestions
+  problem="Running many programs on one machine as if each had it to itself, with its own processes, network and files and a fair share of CPU and memory, without the cost of a VM per program."
+  sees="The same uname -r in every image, free showing the whole machine's memory, OOMKilled with exit 137 and no error, docker top listing host PIDs and odd user names, and Operation not permitted for root."
+  underneath="Namespaces give each container its own PID, network, mount, UTS and IPC view. cgroups count and cap its memory and CPU. The kernel is shared, and so is the user namespace by default: uid 0 inside is uid 0 outside, trimmed to 14 capabilities and filtered by seccomp."
+  breaks="Apps that size heaps and thread pools from the machine instead of the limit, silent OOM kills, CPU throttling, files owned by root on the host, privileged containers and mounted Docker sockets that hand over the host, and kernel bugs that cross every container at once."
+  misconception="That a container is a small VM with its own kernel, that free shows its memory, that --cpus means CPUs, that root inside is harmless, and that container isolation equals VM isolation."
+/>
+
+## Test yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Three containers built from Alpine, Debian and nginx images run uname -r. What do they report?",
+      options: ["Three different kernels", "The same kernel: the host's", "Each image's kernel version", "Nothing: uname is blocked"],
+      answer: 1,
+      why: "Containers share the host kernel. Only the userland (files, libraries) differs.",
+    },
+    {
+      q: "Which namespace did two default containers share with each other and with the host?",
+      options: ["pid", "net", "user", "mnt"],
+      answer: 2,
+      why: "Both were in user:[4026531837], the host's initial user namespace. Docker doesn't remap users by default.",
+    },
+    {
+      q: "A container started with --memory 64m runs free -m. What total does it show?",
+      options: ["64", "The machine's total memory", "128", "0"],
+      answer: 1,
+      why: "free reads the kernel's /proc/meminfo. The limit lives in the cgroup, which free doesn't read.",
+    },
+    {
+      q: "A Node app in a 256 MB container is killed with exit 137 and no error message. Why no 'heap out of memory'?",
+      options: ["Node doesn't print errors in containers", "V8's heap limit (259 MB) was above the container's limit, so the kernel's OOM killer struck first", "Docker hides the logs", "The disk was full"],
+      answer: 1,
+      why: "The kernel kills the whole process at the cgroup limit before V8 reaches its own limit. Set --max-old-space-size below the limit.",
+    },
+    {
+      q: "What does --cpus 0.5 actually configure?",
+      options: ["Half of one physical core, pinned", "50 ms of CPU time per 100 ms period, on any CPU", "A lower clock speed", "One CPU at 50% priority"],
+      answer: 1,
+      why: "It's a CFS quota: cfs_quota_us 50000 per cfs_period_us 100000. nproc still sees every CPU.",
+    },
+    {
+      q: "Root in a default container runs ip link add and gets 'Operation not permitted'. What blocked it?",
+      options: ["The user namespace", "Missing capability: the default set has 14, without net_admin", "SELinux only", "The image"],
+      answer: 1,
+      why: "Docker keeps 14 capabilities. Network configuration needs CAP_NET_ADMIN, which isn't one of them.",
+    },
+    {
+      q: "Why is mounting /var/run/docker.sock into a container dangerous?",
+      options: ["It slows Docker down", "Whoever can reach the socket can start a privileged container: root on the host", "It leaks logs", "It breaks networking"],
+      answer: 1,
+      why: "The socket is the Docker API. Full API access means full control of the host.",
+    },
+    {
+      q: "Why does Docker Desktop on Windows or macOS need a VM at all?",
+      options: ["For speed", "Linux containers need a Linux kernel, and the laptop doesn't have one, so all containers share one Linux VM", "For licensing", "To isolate each container in its own VM"],
+      answer: 1,
+      why: "One VM for all containers; in our outputs its kernel is 5.15.153.1-microsoft-standard-WSL2.",
+    },
+  ]}
+/>
+
+## Interview questions you should be able to answer
+
+<Interview>
+<Question q="How is a container different from a virtual machine?">
+A VM runs its own kernel on virtual hardware provided by a hypervisor, so its isolation boundary is the hypervisor. A container is a process on the host's kernel, isolated with namespaces (PID, network, mount, UTS, IPC, optionally user and cgroup) and limited with cgroups, with capabilities and seccomp trimming root's powers. Containers start in milliseconds and use only their processes' memory, but share the kernel, so kernel bugs and misconfiguration cross container boundaries, and you can't run a different OS kernel inside one.
+</Question>
+<Question q="What are namespaces and cgroups, and which does each docker run flag use?">
+Namespaces control what a process can see: its own process tree, network stack, mounts, hostname and IPC objects. cgroups control and account for what it can use: memory, CPU time, PIDs, I/O. --network and -p relate to the network namespace; --hostname to UTS; --pid=host shares the host's PID namespace; --memory, --memory-swap, --cpus, --cpuset-cpus and --pids-limit are cgroup settings.
+</Question>
+<Question q="A container keeps dying with exit code 137. How do you investigate?">
+137 is SIGKILL. Check docker inspect State.OOMKilled: true means the cgroup hit its memory limit, so compare usage in docker stats with the limit, look for an oom event in docker events, and check whether the runtime sizes itself from the machine rather than the limit, such as a Node heap limit above the container limit. If OOMKilled is false, find who sent SIGKILL: docker kill, an orchestrator, or a stop grace period ending because the app ignored SIGTERM.
+</Question>
+<Question q="Is running as root in a container safe?">
+Safer than root on the host, not safe. Without a user namespace, uid 0 in the container is uid 0 on the host, limited by the 14 default capabilities, seccomp and read-only kernel interfaces. Anything that removes those limits, such as --privileged, extra capabilities, host mounts or the Docker socket, gives host root. Best practice is a non-root USER, dropped capabilities, a read-only root filesystem and no-new-privileges, plus user namespace remapping or rootless mode where possible.
+</Question>
+<Question q="Why does free or top inside a container show the host's memory, and what problems does that cause?">
+Those tools read /proc/meminfo and /proc/stat, which describe the whole kernel; namespaces don't virtualize them, and the limit lives in the cgroup filesystem. Runtimes and apps that size caches, heaps or worker pools from total memory or CPU count overcommit, leading to OOM kills or CPU throttling. Modern runtimes increasingly read cgroups (Node's process.constrainedMemory, the JVM's container support), but you should still set heap sizes and worker counts explicitly from the limits.
+</Question>
+<Question q="What does --privileged do, and when, if ever, should you use it?">
+It gives the container every capability, access to all host devices, and disables seccomp and other confinement, so root inside can modify the shared kernel and host: effectively root on the host. Use it only for tools that genuinely manage the host, like some system agents or Docker-in-Docker in a disposable CI VM, and prefer --cap-add for the one capability you need or --device for one device.
+</Question>
+</Interview>
+
+## What's next
+
+A container is a process with private views and enforced limits, and its filesystem is a stack of image layers with a writable layer on top. Those layers come from somewhere: your Dockerfile, one instruction at a time, through a cache that decides what to rebuild. Next: **[You Changed One Line. Why Did Docker Rebuild Everything?](/posts/why-docker-rebuilt-everything/)**
+
+### Sources and further reading
+
+- Linux man pages: [namespaces(7)](https://man7.org/linux/man-pages/man7/namespaces.7.html), [user_namespaces(7)](https://man7.org/linux/man-pages/man7/user_namespaces.7.html), [cgroups(7)](https://man7.org/linux/man-pages/man7/cgroups.7.html) and [capabilities(7)](https://man7.org/linux/man-pages/man7/capabilities.7.html)
+- Docker docs: [Resource constraints](https://docs.docker.com/engine/containers/resource_constraints/), including what `--cpus` and `--memory` configure
+- Docker docs: [Docker Engine security](https://docs.docker.com/engine/security/), [Seccomp security profiles](https://docs.docker.com/engine/security/seccomp/) and [Isolate containers with a user namespace](https://docs.docker.com/engine/security/userns-remap/)
+- Docker docs: [Rootless mode](https://docs.docker.com/engine/security/rootless/)
+- Node.js docs: [process.constrainedMemory()](https://nodejs.org/api/process.html#processconstrainedmemory)
+- GitHub advisory for runc: [CVE-2024-21626](https://github.com/opencontainers/runc/security/advisories/GHSA-xr7r-f8xq-vfvv), the "Leaky Vessels" container escape, fixed in runc 1.1.12
