@@ -157,6 +157,7 @@ export const weeks: Week[] = [
       {
         day: 4,
         title: "Why Is Your Docker Image 1 GB?",
+        slug: "why-your-docker-image-is-1gb",
         about:
           "Where the gigabyte comes from: the base image, build tools, node_modules and caches you never meant to ship. Multi-stage builds, .dockerignore and distroless images, measured.",
       },
