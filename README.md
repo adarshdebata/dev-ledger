@@ -59,7 +59,7 @@ chain: request       # optional: request | payment
 tags: [cors, http]   # lowercase-kebab-case
 summary: "One or two sentences for cards, RSS and search results."
 author: adarshdebata # optional: an id from content/authors.json
-thumb: origins       # optional card thumbnail: journey | origins | shield
+thumb: origins       # optional card thumbnail: one of THUMBS in lib/posts.ts
 cover: ./cover.webp  # optional
 ---
 ```
