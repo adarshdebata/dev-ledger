@@ -377,6 +377,33 @@ const MOTIFS: Record<Motif, React.ReactNode> = {
       <rect x="20" y="72" width="96" height="7" rx="3.5" className="thumb-grow fill-bad" />
     </>
   ),
+  // Dockerfile steps as rows: the top ones reused, one changed, and every step below it runs again.
+  cache: (
+    <>
+      {[46, 34, 56, 40, 28].map((w, i) => (
+        <g key={i}>
+          <rect
+            x="16"
+            y={13 + i * 15}
+            width="94"
+            height="11"
+            rx="3"
+            strokeWidth="1.5"
+            className={`fill-card ${i < 2 ? "stroke-teal-soft" : i === 2 ? "stroke-accent-soft" : "stroke-bad"}`}
+          />
+          <rect x="22" y={17 + i * 15} width={w} height="3" rx="1.5" className={i < 2 ? "fill-teal-soft/60" : i === 2 ? "fill-accent-soft" : "fill-bad/60"} />
+        </g>
+      ))}
+      {[0, 1].map((i) => (
+        <path key={i} d={`M120 ${19 + i * 15} l3.5 3.5 7 -7`} strokeWidth="1.8" fill="none" strokeLinecap="round" strokeLinejoin="round" className="stroke-ok" />
+      ))}
+      <circle cx="125" cy="48.5" r="3.5" className="fill-accent-soft" />
+      {[0, 1].map((i) => (
+        <circle key={i} cx="125" cy={63.5 + i * 15} r="4" strokeWidth="1.6" className="thumb-pulse fill-card stroke-bad" style={{ animationDelay: `${i * 0.2}s` }} />
+      ))}
+      <path d="M140 48 V82" strokeWidth="1.6" strokeDasharray="3 3" className="thumb-flow stroke-bad" />
+    </>
+  ),
   // A project, its packages, and the one shared store they all link into.
   deps: (
     <>
