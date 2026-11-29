@@ -164,6 +164,7 @@ export const weeks: Week[] = [
       {
         day: 5,
         title: "Your Containers Find Each Other by Name. Who Answers?",
+        slug: "containers-find-each-other-by-name",
         about:
           "How a container gets its own network and address, how Docker's built-in DNS turns a service name into an IP, and how traffic gets from a container out to the internet and back.",
       },
