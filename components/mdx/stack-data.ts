@@ -292,3 +292,184 @@ export const ISOLATION: StackData = {
     },
   ],
 };
+
+/* ------------------------------------------------------------------ build cache */
+
+type Mark = "cached" | "meta" | [string, StackTone];
+const step = (label: string, mark: Mark, detail?: string): StackRow =>
+  mark === "cached"
+    ? { label, detail, badge: { text: "CACHED", tone: "teal" }, tone: "teal" }
+    : mark === "meta"
+      ? { label, detail, badge: { text: "settings only", tone: "muted" }, tone: "muted" }
+      : { label, detail, badge: { text: mark[0], tone: mark[1] }, tone: mark[1] === "bad" ? "bad" : mark[1] === "warn" ? "warn" : "default" };
+
+const FROM = "FROM node:24-alpine";
+const WORKDIR = "WORKDIR /app";
+const COPY_ALL = "COPY . .";
+const COPY_PKG = "COPY package.json package-lock.json ./";
+const NPM_CI = "RUN npm ci";
+const CMD = 'CMD ["node", "src/server.js"]';
+
+export const BUILD: StackData = {
+  title: "Two Dockerfiles, the same edits",
+  sub: "orders-api: Express 5 + pg + pino + zod, 92 packages · BuildKit 0.33.1 · docker build --progress=plain",
+  rowsTitle: "Dockerfile, step by step",
+  termTitle: "BuildKit output",
+  scenarios: [
+    {
+      id: "copy-first",
+      label: "COPY . . first",
+      intro:
+        "The Dockerfile most tutorials start with: copy the whole project, then install. Watch what one changed line in `src/server.js` does to `npm ci`.",
+      steps: [
+        {
+          title: "First build: everything runs",
+          caption: "Nothing is cached yet (we built with `--no-cache`), so every step runs. `npm ci` is the expensive one.",
+          rows: [step(FROM, ["0.1 s", "default"]), step(WORKDIR, "cached"), step(COPY_ALL, ["ran 0.5 s", "default"]), step(NPM_CI, ["ran 10.5 s", "default"]), step(CMD, "meta")],
+          term: ["#7 [3/4] COPY . .", "#7 DONE 0.5s", "#8 [4/4] RUN npm ci", "#8 DONE 10.5s"],
+          result: { ok: true, text: "built in 23.5 s" },
+        },
+        {
+          title: "Rebuild with nothing changed",
+          caption: "Every step's key matches a stored layer, so BuildKit reuses them all. Nothing runs.",
+          rows: [step(FROM, ["0.1 s", "default"]), step(WORKDIR, "cached"), step(COPY_ALL, "cached"), step(NPM_CI, "cached"), step(CMD, "meta")],
+          term: ["#7 [3/4] COPY . .", "#7 CACHED", "#8 [4/4] RUN npm ci", "#8 CACHED"],
+          result: { ok: true, text: "everything CACHED" },
+        },
+        {
+          title: "Change one line of code",
+          caption:
+            "`COPY . .` copies every file, so its key includes `server.js`, and the key changed. Every step after a miss runs again, so `npm ci` reinstalls 92 packages that didn't change.",
+          rows: [
+            step(FROM, ["0.1 s", "default"]),
+            step(WORKDIR, "cached"),
+            step(COPY_ALL, ["ran 0.4 s", "warn"], "server.js changed: the key changed"),
+            step(NPM_CI, ["ran 7.9 s", "bad"], "nothing about dependencies changed"),
+            step(CMD, "meta"),
+          ],
+          term: ["#7 [3/4] COPY . .", "#7 DONE 0.4s", "#8 [4/4] RUN npm ci", "#8 DONE 7.9s"],
+          result: { ok: false, text: "23.4 s: npm ci ran again" },
+        },
+        {
+          title: "Touch the file without changing it",
+          caption: "A new modification time, the same bytes. COPY's key is built from file contents, not timestamps, so the cache holds.",
+          rows: [step(FROM, ["0.1 s", "default"]), step(WORKDIR, "cached"), step(COPY_ALL, "cached", "same content, new timestamp"), step(NPM_CI, "cached"), step(CMD, "meta")],
+          term: ["$ touch src/server.js", "#7 [3/4] COPY . .", "#7 CACHED", "#8 [4/4] RUN npm ci", "#8 CACHED"],
+          result: { ok: true, text: "content unchanged: CACHED" },
+        },
+        {
+          title: "Make an empty git commit",
+          caption:
+            "No project file changed. But `.git` is inside the build context, and a commit rewrites files in it. `COPY . .` copies those too, so its key changes, and `npm ci` runs again.",
+          rows: [
+            step(FROM, ["0.1 s", "default"]),
+            step(WORKDIR, "cached"),
+            step(COPY_ALL, ["ran 0.5 s", "warn"], ".git changed"),
+            step(NPM_CI, ["ran 9.9 s", "bad"]),
+            step(CMD, "meta"),
+          ],
+          term: ['$ git commit --allow-empty -m "docs: fix a typo in the README"', "#7 [3/4] COPY . .", "#7 DONE 0.5s", "#8 [4/4] RUN npm ci", "#8 DONE 9.9s"],
+          result: { ok: false, text: "a commit rebuilt the dependencies" },
+        },
+      ],
+    },
+    {
+      id: "deps-first",
+      label: "package.json first",
+      intro: "The same app, with the files that decide dependencies copied on their own, before `npm ci`, and the code copied after it.",
+      steps: [
+        {
+          title: "First build: everything runs",
+          caption: "Same work as before, split differently: the lockfile and package.json first, then `npm ci`, then the rest of the project.",
+          rows: [step(FROM, ["0.3 s", "default"]), step(WORKDIR, "cached"), step(COPY_PKG, ["ran 0.7 s", "default"]), step(NPM_CI, ["ran 17.1 s", "default"]), step(COPY_ALL, ["ran 0.4 s", "default"]), step(CMD, "meta")],
+          term: ["#7 [3/5] COPY package.json package-lock.json ./", "#7 DONE 0.7s", "#8 [4/5] RUN npm ci", "#8 DONE 17.1s", "#9 [5/5] COPY . .", "#9 DONE 0.4s"],
+        },
+        {
+          title: "Change one line of code",
+          caption:
+            "The two dependency files didn't change, so their COPY is cached, and so is `npm ci` after it. Only the last COPY sees the new `server.js`.",
+          rows: [
+            step(FROM, ["0.1 s", "default"]),
+            step(WORKDIR, "cached"),
+            step(COPY_PKG, "cached"),
+            step(NPM_CI, "cached", "skipped: its inputs didn't change"),
+            step(COPY_ALL, ["ran 0.5 s", "warn"], "server.js changed"),
+            step(CMD, "meta"),
+          ],
+          term: ["#7 [3/5] COPY package.json package-lock.json ./", "#7 CACHED", "#8 [4/5] RUN npm ci", "#8 CACHED", "#9 [5/5] COPY . .", "#9 DONE 0.5s"],
+          result: { ok: true, text: "9.3 s: only the code was copied" },
+        },
+        {
+          title: "Add a dependency",
+          caption: "Now package.json and the lockfile changed, so `npm ci` has to run, and should. The cache saves work that's still valid, nothing more.",
+          rows: [
+            step(FROM, ["0.1 s", "default"]),
+            step(WORKDIR, "cached"),
+            step(COPY_PKG, ["ran 0.2 s", "warn"], "lockfile changed"),
+            step(NPM_CI, ["ran 16.1 s", "default"], "needed this time"),
+            step(COPY_ALL, ["ran 0.4 s", "default"]),
+            step(CMD, "meta"),
+          ],
+          term: ["$ npm install ms@2", "#7 [3/5] COPY package.json package-lock.json ./", "#7 DONE 0.2s", "#8 [4/5] RUN npm ci", "#8 DONE 16.1s"],
+          result: { ok: true, text: "26.0 s: a real change, a real install" },
+        },
+        {
+          title: "Add a dependency, with a cache mount",
+          caption:
+            "`RUN --mount=type=cache,target=/root/.npm npm ci` keeps npm's download cache between builds without putting it in the image. The install still runs, but reuses every package it downloaded before.",
+          rows: [
+            step(FROM, ["0.1 s", "default"]),
+            step(WORKDIR, "cached"),
+            step(COPY_PKG, "cached"),
+            step("RUN --mount=type=cache,target=/root/.npm npm ci", ["ran 5.1 s", "ok"], "downloads reused from earlier builds"),
+            step(COPY_ALL, ["ran 0.2 s", "default"]),
+            step(CMD, "meta"),
+          ],
+          term: ["#8 [stage-0 4/5] RUN --mount=type=cache,target=/root/.npm npm ci", "#8 DONE 5.1s"],
+          result: { ok: true, text: "npm ci: 16.1 s → 5.1 s" },
+        },
+      ],
+    },
+    {
+      id: "busters",
+      label: "Hidden cache busters",
+      intro: "Three ways a cache misses, or hits, when you don't expect it to.",
+      steps: [
+        {
+          title: "An ARG at the top of the file",
+          caption:
+            "`ARG GIT_SHA` declared before `npm ci`, and CI passes a new commit hash every build. Every RUN after an ARG gets it as an environment variable, so a new value is a new key: `npm ci` ran again although it never reads `GIT_SHA`. The COPY above it stayed cached.",
+          rows: [
+            step(FROM, ["0.1 s", "default"]),
+            step("ARG GIT_SHA", "meta", "value changed from c3 to d4"),
+            step(WORKDIR, "cached"),
+            step(COPY_PKG, "cached"),
+            step(NPM_CI, ["ran 8.6 s", "bad"], "doesn't use GIT_SHA, ran anyway"),
+            step(COPY_ALL, ["ran 0.3 s", "default"]),
+          ],
+          term: ["$ docker build --build-arg GIT_SHA=d4 .", "#7 [3/5] COPY package.json package-lock.json ./", "#7 CACHED", "#8 [4/5] RUN npm ci", "#8 DONE 8.6s"],
+          result: { ok: false, text: "move the ARG down to where it's used" },
+        },
+        {
+          title: "A RUN is cached by its text, not its result",
+          caption:
+            "`RUN date -u > /built-at` ran once. Rebuilt a minute later, the image still says the first time: the instruction's text and parent didn't change, so its output wasn't recomputed. Same for `apt-get update`: cached forever, with an ever older package list.",
+          rows: [step("FROM alpine", ["0.1 s", "default"]), step("RUN date -u > /built-at", "cached", "the command never ran again")],
+          term: ["$ docker run --rm datedemo", "Sun Nov 29 21:53:10 UTC 2026", "# rebuilt at 21:54:22, run again:", "Sun Nov 29 21:53:10 UTC 2026"],
+          result: { ok: false, text: "the build is a minute newer; the file isn't" },
+        },
+        {
+          title: "No .dockerignore",
+          caption:
+            "Without it, the build context includes the project's own `node_modules`, built on Windows for Windows. 10.30 MB took 8.3 seconds to send, and every change in it invalidates `COPY . .`.",
+          rows: [
+            step("build context, no .dockerignore", ["10.30 MB, 8.3 s", "bad"], "node_modules from the host included"),
+            step("build context, .dockerignore: node_modules, .git", ["45.18 kB", "ok"]),
+          ],
+          term: ["#5 transferring context: 10.30MB 8.3s done", "# with .dockerignore:", "#4 transferring context: 45.18kB 0.1s done"],
+          result: { ok: true, text: "ignore what the image shouldn't see" },
+        },
+      ],
+    },
+  ],
+};
