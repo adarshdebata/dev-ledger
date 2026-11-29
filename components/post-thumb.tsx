@@ -436,6 +436,31 @@ const MOTIFS: Record<Motif, React.ReactNode> = {
       ))}
     </>
   ),
+  // Containers on one bridge; a name goes up to Docker's DNS and comes back down as an address.
+  names: (
+    <>
+      <line x1="14" y1="76" x2="146" y2="76" strokeWidth="2" className="stroke-line-strong" />
+      {[30, 80, 130].map((x, i) => (
+        <g key={x}>
+          <line x1={x} y1="60" x2={x} y2="76" strokeWidth="1.5" className="stroke-line-strong" />
+          <rect
+            x={x - 15}
+            y="42"
+            width="30"
+            height="18"
+            rx="4"
+            strokeWidth="1.5"
+            className={`fill-card ${i === 0 ? "stroke-accent-soft" : i === 2 ? "stroke-teal-soft" : "stroke-line-strong"}`}
+          />
+        </g>
+      ))}
+      <rect x="58" y="10" width="44" height="16" rx="8" strokeWidth="1.5" className="fill-teal-tint stroke-teal-soft" />
+      <rect x="66" y="16.5" width="28" height="3" rx="1.5" className="fill-teal-soft" />
+      <path d="M36 42 Q46 22 58 19" strokeWidth="1.6" fill="none" strokeDasharray="3 3" className="thumb-flow stroke-accent-soft" />
+      <path d="M102 19 Q116 22 124 42" strokeWidth="1.6" fill="none" strokeDasharray="3 3" className="thumb-flow stroke-teal-soft" />
+      <circle cx="130" cy="51" r="3.5" className="thumb-pulse fill-teal-soft" />
+    </>
+  ),
   // A project, its packages, and the one shared store they all link into.
   deps: (
     <>
