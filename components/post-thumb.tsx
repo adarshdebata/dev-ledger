@@ -404,6 +404,38 @@ const MOTIFS: Record<Motif, React.ReactNode> = {
       <path d="M140 48 V82" strokeWidth="1.6" strokeDasharray="3 3" className="thumb-flow stroke-bad" />
     </>
   ),
+  // A tall stack of layers beside a short one: the same app, with the build tools left behind.
+  weight: (
+    <>
+      {[56, 40, 72, 30, 18].map((w, i) => (
+        <rect
+          key={i}
+          x="12"
+          y={14 + i * 15}
+          width={w}
+          height="11"
+          rx="3"
+          strokeWidth="1.5"
+          className={`fill-card ${i === 2 ? "stroke-bad" : "stroke-line-strong"}`}
+        />
+      ))}
+      <path d="M92 50 H110" strokeWidth="1.8" strokeDasharray="4 3" className="thumb-flow stroke-accent-soft" />
+      <path d="M106 45 l5 5 -5 5" strokeWidth="1.8" fill="none" strokeLinecap="round" strokeLinejoin="round" className="stroke-accent-soft" />
+      {[28, 14].map((w, i) => (
+        <rect
+          key={i}
+          x="118"
+          y={59 + i * 15}
+          width={w}
+          height="11"
+          rx="3"
+          strokeWidth="1.5"
+          className={`thumb-slide fill-card ${i === 0 ? "stroke-teal-soft" : "stroke-accent-soft"}`}
+          style={{ animationDelay: `${i * 0.15}s` }}
+        />
+      ))}
+    </>
+  ),
   // A project, its packages, and the one shared store they all link into.
   deps: (
     <>
