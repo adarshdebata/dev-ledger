@@ -344,3 +344,173 @@ export const CONTAINER_DNS: FlowData = {
     },
   ],
 };
+
+/* ------------------------------------------------------------------ docker compose up */
+
+export const COMPOSE_START: FlowData = {
+  title: "docker compose up, second by second",
+  sub: "db: postgres:18-alpine with a 5-second init script · app: Node.js 24 + pg, connects at startup",
+  logTitle: "Logs (times since db started)",
+  actors: [
+    { id: "compose", label: "docker compose", sub: "v5.5.1", icon: "terminal" },
+    { id: "db", label: "db", sub: "postgres:18-alpine", icon: "database" },
+    { id: "app", label: "app", sub: "Node.js 24 + pg", icon: "container" },
+  ],
+  scenarios: [
+    {
+      id: "plain",
+      label: "depends_on only",
+      intro: "`depends_on: [db]` and nothing else. Compose starts db first, then the app, and finishes with exit code 0.",
+      steps: [
+        {
+          title: "Compose creates everything and starts db",
+          caption:
+            "A network, a volume, two containers, named after the project. `Started` means db's main process started. Postgres has only just begun creating its database files.",
+          msgs: [{ from: "compose", to: "db", label: "create + start" }],
+          badges: { db: { text: "initdb running" } },
+          log: ["+0.0s   Network shop_default Created", "+0.0s   Volume shop_pgdata Created", "+0.0s   Container shop-db-1 Started"],
+        },
+        {
+          title: "1.3 seconds later, it starts the app",
+          caption: "That's all `depends_on` waits for in its short form: the dependency's container to be started. Compose prints `Started` again and exits 0. As far as it's concerned, it's done.",
+          msgs: [{ from: "compose", to: "app", label: "start: db is started" }],
+          badges: { db: { text: "initdb running" }, app: { text: "connecting…" } },
+          log: ["+1.3s   Container shop-app-1 Started", "$ echo $?", "0"],
+        },
+        {
+          title: "The app connects, and nothing is listening",
+          caption: "Postgres isn't accepting TCP connections yet, so the connection is refused at once. The app logs it and exits with 1.",
+          msgs: [{ from: "app", to: "db", label: "connect 172.18.0.2:5432", tone: "bad" }],
+          badges: { db: { text: "initdb running" }, app: { text: "exited (1)", tone: "bad" } },
+          log: ["+3.2s   app-1  cannot reach the database: ECONNREFUSED connect ECONNREFUSED 172.18.0.2:5432"],
+        },
+        {
+          title: "Postgres is ready 13.3 seconds after it started",
+          caption:
+            "First initdb, then a temporary server that runs the init scripts (ours sleeps 5 seconds), then a restart into the real server. Only that one listens on port 5432. By then the app had been dead for ten seconds.",
+          msgs: [{ from: "db", to: "db", label: "listening on 5432", tone: "ok" }],
+          badges: { db: { text: "ready, 13.3 s", tone: "ok" }, app: { text: "exited (1)", tone: "bad" } },
+          log: [
+            "+7.3s   initdb: warning: enabling \"trust\" authentication for local connections",
+            "+13.2s  PostgreSQL init process complete; ready for start up.",
+            "+13.3s  LOG:  listening on IPv4 address \"0.0.0.0\", port 5432",
+            "+13.3s  LOG:  database system is ready to accept connections",
+          ],
+          result: { ok: false, text: "app died 10 s before the database was ready" },
+        },
+      ],
+    },
+    {
+      id: "socket",
+      label: "Healthcheck: socket",
+      intro:
+        "The healthcheck from countless examples, `pg_isready -U postgres`, every second, and `condition: service_healthy` on the app. Compose waits for db to be healthy. Watch what healthy means here.",
+      steps: [
+        {
+          title: "db starts; Compose waits",
+          caption: "This time Compose holds the app back and polls db's health status. The healthcheck runs inside db every second.",
+          msgs: [{ from: "compose", to: "db", label: "start, then wait for healthy" }],
+          badges: { db: { text: "initdb running" } },
+          log: ["+0.0s   Container shop-db-1 Started", "+0.0s   Container shop-db-1 Waiting"],
+        },
+        {
+          title: "A temporary server starts, on a socket only",
+          caption:
+            "To run the init scripts, the entrypoint starts Postgres with TCP turned off: it listens on a Unix socket inside the container, nothing else. And it logs the very same line the real server will: ready to accept connections.",
+          msgs: [{ from: "db", to: "db", label: "temp server: socket only" }],
+          badges: { db: { text: "init scripts, no TCP", tone: "warn" } },
+          log: ["+4.0s   LOG:  listening on Unix socket \"/run/postgresql/.s.PGSQL.5432\"", "+4.0s   LOG:  database system is ready to accept connections"],
+        },
+        {
+          title: "The healthcheck passes: it asked the socket",
+          caption: "Without `-h`, pg_isready connects through that Unix socket, which is up. Docker marks db healthy, and Compose starts the app.",
+          msgs: [
+            { from: "db", to: "db", label: "pg_isready → accepting", tone: "ok" },
+            { from: "compose", to: "app", label: "start: db is healthy" },
+          ],
+          badges: { db: { text: "healthy", tone: "ok" }, app: { text: "connecting…" } },
+          log: ["/run/postgresql:5432 - accepting connections", "+4.4s   health_status: healthy", "+4.9s   Container shop-app-1 Started"],
+        },
+        {
+          title: "The app connects over TCP: refused",
+          caption: "The app doesn't use the socket; it connects to db:5432 over the network, where nothing listens yet. Same error as with no healthcheck at all.",
+          msgs: [{ from: "app", to: "db", label: "connect 172.18.0.2:5432", tone: "bad" }],
+          badges: { db: { text: "healthy, no TCP", tone: "warn" }, app: { text: "exited (1)", tone: "bad" } },
+          log: ["+6.1s   app-1  cannot reach the database: ECONNREFUSED connect ECONNREFUSED 172.18.0.2:5432"],
+        },
+        {
+          title: "TCP opens 5.3 seconds after \"healthy\"",
+          caption: "The init script finishes, the temporary server stops, the real one starts and listens on port 5432. Compose's output for this run: Healthy, Started, exit code 0.",
+          msgs: [{ from: "db", to: "db", label: "listening on 5432", tone: "ok" }],
+          badges: { db: { text: "ready, 9.7 s", tone: "ok" }, app: { text: "exited (1)", tone: "bad" } },
+          log: ["+9.7s   LOG:  listening on IPv4 address \"0.0.0.0\", port 5432", "+9.7s   LOG:  database system is ready to accept connections"],
+          result: { ok: false, text: "healthy is whatever your check says" },
+        },
+      ],
+    },
+    {
+      id: "tcp",
+      label: "Healthcheck: TCP",
+      intro: "One change: `pg_isready -h 127.0.0.1 -U postgres -d shop`. Now the check uses TCP, the way the app does.",
+      steps: [
+        {
+          title: "The temporary server doesn't count any more",
+          caption: "During initialization only the socket exists, so a check over TCP keeps failing, and db stays unhealthy. Compose keeps the app waiting.",
+          msgs: [{ from: "db", to: "db", label: "pg_isready -h 127.0.0.1: no response", tone: "warn" }],
+          badges: { db: { text: "starting", tone: "warn" } },
+          log: ["+5.9s   LOG:  listening on Unix socket \"/run/postgresql/.s.PGSQL.5432\"", "# health: starting (TCP not open yet)"],
+        },
+        {
+          title: "TCP opens, the check passes, the app starts",
+          caption: "The real server listens on 5432 at 12.2 seconds; the next check succeeds, and Compose starts the app 0.8 seconds later.",
+          msgs: [
+            { from: "db", to: "db", label: "127.0.0.1:5432 accepting", tone: "ok" },
+            { from: "compose", to: "app", label: "start: db is healthy" },
+          ],
+          badges: { db: { text: "healthy", tone: "ok" } },
+          log: ["+12.2s  LOG:  listening on IPv4 address \"0.0.0.0\", port 5432", "127.0.0.1:5432 - accepting connections", "+12.9s  Container shop-app-1 Started"],
+        },
+        {
+          title: "First try, connected",
+          caption: "The app's first and only connection attempt succeeds. Nothing else changed: same images, same order, one flag in the healthcheck.",
+          msgs: [
+            { from: "app", to: "db", label: "connect db:5432" },
+            { from: "db", to: "app", label: "2 orders", tone: "ok" },
+          ],
+          badges: { db: { text: "healthy", tone: "ok" }, app: { text: "running", tone: "ok" } },
+          log: ["+14.2s  app-1  connected to db, 2 orders", "+14.2s  app-1  listening on 3000"],
+          result: { ok: true, text: "ready means: reachable the way the app connects" },
+        },
+      ],
+    },
+    {
+      id: "restart",
+      label: "restart: on-failure",
+      intro: "No healthcheck, but `restart: on-failure` on the app. A popular fix. It works, eventually.",
+      steps: [
+        {
+          title: "Crash, restart, crash",
+          caption: "Each time the app exits with 1, Docker starts it again, waiting a little longer between attempts.",
+          msgs: [
+            { from: "app", to: "db", label: "connect: refused", tone: "bad" },
+            { from: "app", to: "app", label: "restart" },
+          ],
+          badges: { app: { text: "crash loop", tone: "warn" } },
+          log: ["22:44:38  cannot reach the database: ECONNREFUSED connect ECONNREFUSED 172.18.0.2:5432", "22:44:41  cannot reach the database: ECONNREFUSED connect ECONNREFUSED 172.18.0.2:5432", "22:44:43  cannot reach the database: ECONNREFUSED connect ECONNREFUSED 172.18.0.2:5432"],
+        },
+        {
+          title: "Seventh time lucky",
+          caption:
+            "After six failures, Postgres is up and the app connects. `docker compose ps` says `Up 17 seconds`: nothing looks wrong. Only the restart count and the logs remember. In production, the same policy hides a real crash loop just as well.",
+          msgs: [
+            { from: "app", to: "db", label: "connect db:5432" },
+            { from: "db", to: "app", label: "2 orders", tone: "ok" },
+          ],
+          badges: { app: { text: "Up 17 seconds", tone: "ok" } },
+          log: ["22:44:44, :46, :48  three more ECONNREFUSED", "22:44:52  connected to db, 2 orders", "$ docker inspect shop-app-1 --format '{{.RestartCount}}'", "6"],
+          result: { ok: true, text: "works, after 6 hidden crashes" },
+        },
+      ],
+    },
+  ],
+};
