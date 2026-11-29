@@ -150,6 +150,7 @@ export const weeks: Week[] = [
       {
         day: 3,
         title: "You Changed One Line. Why Did Docker Rebuild Everything?",
+        slug: "why-docker-rebuilt-everything",
         about:
           "How each Dockerfile instruction becomes a layer, how the build cache decides what to reuse, and why the order of COPY and RUN decides whether a rebuild takes seconds or minutes.",
       },
