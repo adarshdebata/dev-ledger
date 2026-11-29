@@ -1,4 +1,5 @@
 import { BALANCER, EDGE, PROXY, type FlowData } from "./flow-data";
+import { DOCKER_RUN } from "./flow-docker";
 import { inline } from "./inline";
 import { FlowPlayer } from "./lazy";
 
@@ -69,3 +70,4 @@ function FlowSteps({ data }: { data: FlowData }) {
 export const ProxyFlow = () => <FlowFigure data={PROXY} />;
 export const BalancerFlow = () => <FlowFigure data={BALANCER} />;
 export const EdgeFlow = () => <FlowFigure data={EDGE} />;
+export const RunFlow = () => <FlowFigure data={DOCKER_RUN} />;

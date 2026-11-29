@@ -4,7 +4,7 @@ import { Callout, CodeBlock, Compare, DevTools, FiveQuestions, H2, H3, SmartLink
 import { CodeTabs, Predict } from "./client-bits";
 import { BindMap } from "./bind";
 import { DnsLookup } from "./dns";
-import { BalancerFlow, EdgeFlow, ProxyFlow } from "./flow";
+import { BalancerFlow, EdgeFlow, ProxyFlow, RunFlow } from "./flow";
 import { HandshakeTimeline } from "./handshake";
 import { HeaderTrip } from "./header-trip";
 import { InstallPipeline } from "./install";
@@ -66,6 +66,7 @@ export function mdxComponents(slug: string, section: "posts" | "case-studies" = 
     ProxyFlow,
     BalancerFlow,
     EdgeFlow,
+    RunFlow,
     TimingTab,
     IdMachine,
     BitLayout,
