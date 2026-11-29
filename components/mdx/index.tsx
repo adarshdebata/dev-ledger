@@ -13,7 +13,7 @@ import { LockfileTimeline } from "./lockfile";
 import { RequestJourney } from "./journey";
 import { CorsPlayground, HelmetLab } from "./lazy";
 import { Quiz } from "./quiz";
-import { BuildStack, ImageStack, IsolationStack } from "./stack";
+import { BuildStack, DataStack, ImageStack, IsolationStack } from "./stack";
 import { RequireWalk } from "./require-walk";
 import { OriginCompare } from "./origin-compare";
 import { PnpmLinks } from "./pnpm-links";
@@ -72,6 +72,7 @@ export function mdxComponents(slug: string, section: "posts" | "case-studies" = 
     BuildStack,
     ImageStack,
     DnsFlow,
+    DataStack,
     TimingTab,
     IdMachine,
     BitLayout,

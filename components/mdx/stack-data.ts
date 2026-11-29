@@ -595,3 +595,141 @@ export const DIET: StackData = {
     },
   ],
 };
+
+/* ------------------------------------------------------------------ container data */
+
+const ro = (label: string, detail?: string): StackRow => ({ label, detail, badge: { text: "read-only", tone: "muted" }, tone: "muted" });
+const ANON = "volume 84eabf7739c5…c6c2";
+
+export const DATA: StackData = {
+  title: "Where a container's files live",
+  sub: "alpine, postgres:18-alpine (PostgreSQL 18.7) and a Node.js app on Docker Desktop 4.94",
+  rowsTitle: "Storage, top to bottom",
+  termTitle: "Terminal",
+  sizeMax: 65,
+  scenarios: [
+    {
+      id: "layer",
+      label: "Writable layer",
+      intro: "A container writes a file into its own filesystem. Where does it go, and what does it survive?",
+      steps: [
+        {
+          title: "Writes land in the writable layer",
+          caption:
+            "The image's layers are read-only. The container's changes go into a thin layer of its own on top: `docker diff` lists them, `A` for added. Here, 8.19 kB on top of a 9.12 MB image.",
+          rows: [{ label: "writable layer", detail: "A /orders.txt", badge: { text: "8.19 kB", tone: "teal" }, tone: "teal" }, ro("alpine image layer", "9.12 MB, shared by every alpine container")],
+          term: ['$ docker exec notes sh -c \'echo "order 1042: paid" > /orders.txt\'', "$ docker diff notes", "A /orders.txt", "$ docker ps -s", "notes     8.19kB (virtual 9.12MB)"],
+        },
+        {
+          title: "Stop and start: still there",
+          caption: "Stopping a container stops its process. Its writable layer stays on disk, so the file is waiting when it starts again.",
+          rows: [{ label: "writable layer", detail: "A /orders.txt", badge: { text: "kept", tone: "ok" }, tone: "ok" }, ro("alpine image layer")],
+          term: ["$ docker stop notes && docker start notes", "$ docker exec notes cat /orders.txt", "order 1042: paid"],
+        },
+        {
+          title: "docker rm: the layer goes with the container",
+          caption:
+            "Removing the container deletes its writable layer. A new container from the same image starts with an empty one, because the image never changed.",
+          rows: [{ label: "writable layer", detail: "deleted with the container", gone: true, tone: "bad", badge: { text: "gone", tone: "bad" } }, ro("alpine image layer", "unchanged")],
+          term: ["$ docker rm -f notes", "$ docker run --rm alpine cat /orders.txt", "! cat: can't open '/orders.txt': No such file or directory"],
+          result: { ok: false, text: "container data lives and dies with the container" },
+        },
+      ],
+    },
+    {
+      id: "postgres",
+      label: "Postgres, no -v",
+      intro: "`docker run -d --name pg1 -e POSTGRES_PASSWORD=secret postgres:18-alpine`. No volume flag. Then a row, a `docker rm -f`, and a new container.",
+      steps: [
+        {
+          title: "Docker created a volume anyway",
+          caption:
+            "The postgres image declares `VOLUME /var/lib/postgresql`. Without `-v`, Docker creates an anonymous volume there, named with 64 random hex characters, outside the container's layers.",
+          rows: [{ label: "writable layer", badge: { text: "pg1", tone: "default" } }, { label: ANON, detail: "mounted at /var/lib/postgresql", badge: { text: "anonymous", tone: "warn" }, tone: "warn" }, ro("postgres:18-alpine layers")],
+          term: ["$ docker inspect pg1 --format '{{range .Mounts}}type={{.Type}} name={{.Name}} dest={{.Destination}}{{end}}'", "type=volume name=84eabf7739c5b7c625a3e4ee8b473d35aa22b146aae0c0a1f3dd1d81a807c6c2 dest=/var/lib/postgresql"],
+        },
+        {
+          title: "Write a row, then remove the container",
+          caption: "The row is written to the volume, not the writable layer. `docker rm -f pg1` deletes the container and its layer, and leaves the volume, now attached to nothing.",
+          rows: [
+            { label: "writable layer", detail: "pg1 removed", gone: true, tone: "bad", badge: { text: "gone", tone: "bad" } },
+            { label: ANON, detail: "orders: (1042, 499)", badge: { text: "still on disk", tone: "ok" }, tone: "ok" },
+          ],
+          term: ["INSERT 0 1", "$ docker rm -f pg1", "$ docker volume ls", "local     84eabf7739c5b7c625a3e4ee8b473d35aa22b146aae0c0a1f3dd1d81a807c6c2"],
+        },
+        {
+          title: "A new container gets a new, empty volume",
+          caption: "Same command, new container, new anonymous volume. The database starts empty, and it looks exactly like data loss.",
+          rows: [
+            { label: "writable layer", badge: { text: "pg2", tone: "default" } },
+            { label: "a new anonymous volume", detail: "empty database", badge: { text: "anonymous", tone: "warn" }, tone: "warn" },
+            { label: ANON, detail: "orphaned, nobody mounts it", badge: { text: "dangling", tone: "muted" }, tone: "muted" },
+          ],
+          term: ["$ docker exec pg2 psql -U postgres -c 'select * from orders'", '! ERROR:  relation "orders" does not exist'],
+          result: { ok: false, text: "not lost: orphaned" },
+        },
+        {
+          title: "Mount the orphan by name: the row is back",
+          caption: "Point a new container at the old volume's name, and the data is there. A named volume, `-v pgdata:/var/lib/postgresql`, makes this the normal case instead of a rescue.",
+          rows: [{ label: "writable layer", badge: { text: "pg3", tone: "default" } }, { label: ANON, detail: "-v 84eabf77…:/var/lib/postgresql", badge: { text: "reattached", tone: "ok" }, tone: "ok" }],
+          term: ["$ docker exec pg3 psql -U postgres -c 'select * from orders'", "  id  | amount", "------+--------", " 1042 |    499"],
+          result: { ok: true, text: "name your volumes" },
+        },
+      ],
+    },
+    {
+      id: "bind",
+      label: "Bind mount",
+      intro: "An image built with `RUN npm ci` has 92 packages in `/app/node_modules`. For live reloading, you mount your project folder over `/app`.",
+      steps: [
+        {
+          title: "The image has node_modules",
+          caption: "Built by the Dockerfile, inside the image: `/app/src`, `/app/package.json`, and `/app/node_modules` with 92 packages.",
+          rows: [ro("image: /app/node_modules", "92 packages from npm ci"), ro("image: /app/src, package.json")],
+          term: ["$ docker run --rm cachedemo:deps-first ls /app/node_modules | wc -l", "92"],
+        },
+        {
+          title: "Mount your folder over /app",
+          caption:
+            "A bind mount covers the whole path. Everything the image had under `/app` is hidden, including `node_modules`, because your folder doesn't have one.",
+          rows: [
+            { label: "bind mount: your folder → /app", detail: "src, package.json, no node_modules", badge: { text: "covers /app", tone: "warn" }, tone: "warn" },
+            { label: "image: /app/node_modules", detail: "hidden under the mount", gone: true, tone: "bad", badge: { text: "hidden", tone: "bad" } },
+          ],
+          term: ['$ docker run --rm -v "$PWD":/app cachedemo:deps-first', "! Error: Cannot find module 'express'", "Require stack:", "- /app/src/server.js"],
+          result: { ok: false, text: "MODULE_NOT_FOUND" },
+        },
+        {
+          title: "Add an anonymous volume at /app/node_modules",
+          caption:
+            "A more specific mount wins over the folder mount. A new volume mounted where the image has files is filled with the image's copy first, so the 92 packages come back, and your code still reloads from your folder.",
+          rows: [
+            { label: "volume 1d756571233d… → /app/node_modules", detail: "filled from the image on first use", badge: { text: "92 packages", tone: "ok" }, tone: "ok" },
+            { label: "bind mount: your folder → /app", badge: { text: "your code", tone: "teal" }, tone: "teal" },
+          ],
+          term: ['$ docker run -d -v "$PWD":/app -v /app/node_modules cachedemo:deps-first', "listening on 3000"],
+          result: { ok: true, text: "code from your folder, packages from the image" },
+        },
+      ],
+    },
+    {
+      id: "speed",
+      label: "Speed",
+      intro: "The same `npm ci` (92 packages, 1,965 files) in three places, twice each, on Docker Desktop for Windows.",
+      steps: [
+        {
+          title: "Bind mount, named volume, container filesystem",
+          caption:
+            "A bind mount of a Windows folder crosses from the Linux VM to Windows for every file. Volumes and the container's own layer stay inside the VM. The numbers were noisy, the order never changed.",
+          rows: [
+            { label: "bind mount of a Windows folder", size: 62.1, sizeLabel: "62.1 s · 28.4 s", tone: "bad" },
+            { label: "named volume", size: 17.1, sizeLabel: "9.4 s · 17.1 s", tone: "teal" },
+            { label: "container's own filesystem", size: 9.3, sizeLabel: "9.3 s · 8.1 s", tone: "teal" },
+          ],
+          term: ["== round 1", "bind mount:  npm ci: 62084 ms (1965 files written)", "volume:      npm ci: 9436 ms", "container:   npm ci: 9348 ms", "== round 2", "bind mount:  npm ci: 28430 ms", "volume:      npm ci: 17118 ms", "container:   npm ci: 8095 ms"],
+          result: { ok: false, text: "the bind mount was slowest in both rounds" },
+        },
+      ],
+    },
+  ],
+};
