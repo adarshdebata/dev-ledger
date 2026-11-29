@@ -1,0 +1,306 @@
+---
+title: "Why Is Your Docker Image 1 GB?"
+subtitle: "We packaged 8 kB of compiled JavaScript six ways: from 1,278 MB of files down to 176 MB. Where the gigabyte comes from, why deleting files made the image bigger, and what each smaller base costs you."
+date: 2026-11-30
+series: 3
+roadmap: [57, 58, 59]
+tags: [docker, builds, performance, security]
+author: adarshdebata
+thumb: weight
+summary: "The full node:24 image carries 619 MB of compilers and 194 MB of version-control tools, so a naive build of a tiny API reached 1,278 MB of files. Layers only add, so deleting files in a later step made the image 17 kB bigger. A slim base, a multi-stage build that ships only dist and production dependencies, and Alpine or distroless runtimes took it to 176 MB. An image also has three sizes: its files, its compressed download, and its disk footprint, which on the containerd store is both added together."
+---
+
+**You use it every day. But do you actually know what happens underneath?** [The last post](/posts/why-docker-rebuilt-everything/) made rebuilds fast. Fast isn't small: the cache happily reuses a 600 MB layer forever. This one is about what's inside those layers, and what it costs to carry it.
+
+Your service is a few thousand lines of code. The image is over a gigabyte. Pulls on a new server take minutes, the registry bill grows, and the security scanner reports hundreds of vulnerabilities in packages you've never heard of.
+
+## What you see
+
+Six images of the same app, a small Express API in TypeScript whose compiled output is 8 kB:
+
+```text title="docker image ls sizedemo (real output)"
+IMAGE                     DISK USAGE   CONTENT SIZE
+sizedemo:1-naive               1.7GB          425MB
+sizedemo:2-delete-later        1.7GB          425MB
+sizedemo:3-slim                403MB         96.2MB
+sizedemo:4-multistage          349MB         82.9MB
+sizedemo:5-alpine              263MB         64.6MB
+sizedemo:6-distroless          234MB         57.6MB
+```
+
+Two columns, neither of them "the" size, and a registry page that shows a third number again. And the second image is the one that should worry you: its Dockerfile deletes things, and it didn't shrink.
+
+<Predict
+  question="After RUN npm install and RUN npm run build, we added a third step: RUN rm -rf /root/.npm node_modules/typescript. What happened to the image size?"
+  options={[
+    "It shrank by about 30 MB",
+    "It shrank a little: the npm cache only",
+    "It grew by 17 kB",
+    "The build failed",
+  ]}
+  answer={2}
+>
+**It grew by 17 kB**: 1,703,862,183 bytes before, 1,703,879,246 after. A layer can't remove anything from the layers under it. The new layer only contains <Term id="whiteout">whiteouts</Term>, markers that hide the deleted files from the container. The 56.3 MB layer that `npm install` wrote is still there, still downloaded by every server that pulls the image.
+</Predict>
+
+## What's underneath
+
+### One image, three sizes
+
+Before cutting anything, it helps to know what you're measuring. `docker image ls` on Docker's newer containerd image store shows two columns, and the files inside the image are a third number:
+
+| | Files in the image | CONTENT SIZE | DISK USAGE |
+| --- | --- | --- | --- |
+| What it is | The unpacked layers: what a container sees | The compressed layers: what a registry stores and `docker pull` moves | Both, as stored on this machine |
+| Naive image | 1,278 MB | 425 MB | 1.7 GB |
+| Distroless image | 176 MB | 57.6 MB | 234 MB |
+
+The files column is the sum of the layer sizes in `docker history`. DISK USAGE is exactly that plus CONTENT SIZE, for every image we checked: Docker's documentation explains that containerd keeps the compressed layers as received *and* extracts them to disk. So that 1.7 GB is real disk space, and the number that matters for deploys is the download: 425 MB against 57.6 MB, on every new server, every scale-up.
+
+### Where 1,278 MB comes from
+
+`docker history` attributes every megabyte to a step. The naive image starts `FROM node:24`, and the full `node:24` brings this:
+
+```text title="docker history node:24, non-empty layers (real output)"
+218MB   RUN /bin/sh -c ARCH= && dpkgArch="$(dpkg --p…        Node.js
+619MB   RUN /bin/sh -c set -ex;  apt-get update;  ap…        compilers and dev libraries
+194MB   RUN /bin/sh -c set -eux;  apt-get update;  a…        version control and tools
+51.5MB  RUN /bin/sh -c set -eux;  apt-get update;  a…        curl, certificates
+133MB   # debian.sh --arch 'amd64' out/ 'bookworm' '…        Debian 12
+```
+
+The full image is meant for building things. Inside it we found `gcc`, `g++`, `make`, `python3`, `git` and `curl`, among 413 Debian packages. That's useful for compiling native npm modules, and useless at runtime. On top, our Dockerfile added 58 MB: a 56.3 MB `npm install` layer (43 MB of `node_modules` including TypeScript and the type definitions, plus a 9.1 MB npm cache) and the 8 kB of compiled code.
+
+So almost none of the gigabyte is your app. It's the <Term id="base-image">base image</Term>, and the tools you needed to build, not to run.
+
+### Layers only ever add
+
+Each layer is a set of changes on top of the ones below. Deleting a file in a later layer writes a whiteout; the file's bytes stay in the earlier layer, and pulling the image pulls them. That's why our delete step added 16.4 kB instead of removing 30 MB.
+
+The rule: if you create something you don't want to ship, remove it **in the same `RUN`** that created it, or better, never create it in the image you ship. That second option is what multi-stage builds are for.
+
+### A smaller base
+
+The quickest win is changing one word in `FROM`:
+
+| Base image | Files | Download | OS packages | Shell and package manager |
+| --- | --- | --- | --- | --- |
+| `node:24` | 1,220 MB | 410 MB | 413 | bash, apt, gcc, make, git, curl |
+| `node:24-slim` | 248 MB | 80 MB | 88 | bash, apt |
+| `node:24-alpine` | 181 MB | 62 MB | 19 | BusyBox sh, apk |
+| `gcr.io/distroless/nodejs24-debian13` | 159 MB | 55 MB | 14 | none |
+
+Package counts matter beyond disk: every package is something a scanner can flag and an attacker can use. The images' own <Term id="sbom">SBOMs</Term> show the difference: `node:24`'s is 16 MB, Alpine's 0.30 MB.
+
+### Multi-stage builds: ship only what runs
+
+A <Term id="multi-stage-build">multi-stage build</Term> has several `FROM` lines. Earlier stages can use any tools; only the last stage becomes the image, and it receives only what you copy into it:
+
+```dockerfile title="Dockerfile"
+FROM node:24-slim AS build
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY . .
+RUN npm run build
+
+FROM node:24-slim AS prod-deps
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
+
+FROM node:24-slim
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=prod-deps /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+USER node
+CMD ["node", "dist/server.js"]
+```
+
+The `build` stage has TypeScript and every dev dependency. The `prod-deps` stage installs only production dependencies and clears npm's cache in the same `RUN`. The final image gets 16.7 MB of `node_modules` instead of 56.3, and `dist/`. Nothing else crosses over, and it runs as the unprivileged `node` user ([why that matters](/posts/a-container-isnt-a-small-vm/)). Swap the final `FROM` for Alpine or distroless and the same structure works.
+
+Press **Next** to walk through all six builds, layer by layer:
+
+<ImageStack />
+
+### Node.js is the floor
+
+Look at the last three builds: Node.js is 127 to 167 MB of each, and your app is 17 MB. Below a certain point you're not trimming your image any more, you're trimming your runtime. That's a reason to stop at slim or Alpine for most services, and to choose distroless for what it removes (a shell, a package manager), not for the last few megabytes.
+
+### Alpine's catch: a different C library
+
+Alpine uses <Term id="musl">musl</Term> instead of the glibc that Debian and most other distributions use. Programs and native modules compiled for one usually can't run on the other. We copied the `node` binary from the slim image into Alpine to show what that looks like:
+
+```text title="a glibc binary on Alpine (real output)"
+$ docker run --rm musltrap
+exec /usr/local/bin/node: no such file or directory
+```
+
+The file is right there: 126,595,440 bytes. What's missing is the program that loads it, glibc's `/lib64/ld-linux-x86-64.so.2`, and the error names the binary instead. If you see "no such file or directory" for a file that exists, think C library first. For npm, it means native modules must be installed *inside* the Alpine image, never copied from a Debian stage or from your laptop.
+
+### Distroless's catch: nothing to type into
+
+<Term id="distroless">Distroless</Term> images have the runtime and the libraries it links to, and nothing else. Our app ran fine (`{"ok":true}`), and then:
+
+```text title="docker exec into a distroless container (real output)"
+$ docker exec dl-app sh
+OCI runtime exec failed: exec failed: unable to start container process: exec: "sh": executable file not found in $PATH
+```
+
+No `sh`, no `ls`, no package manager: an attacker who gets code execution has no tools, and neither do you. Plan for debugging: the images have `:debug` variants with a BusyBox shell, and you can start a throwaway container that joins the broken one's namespaces with `--pid container:<name> --network container:<name>`, bringing its own tools. Also note that the default distroless image runs as root (`User "0"`); use the `nonroot` user or the `:nonroot` tag.
+
+<Callout type="story" title="Think of it like this">
+You built a bookshelf in your workshop, and now you're moving house. The naive Dockerfile loads the whole workshop into the van: the saw, the drill, the offcuts, and the bookshelf somewhere in the middle. Deleting files in a later step is taping a note to the saw saying "ignore this"; it's still in the van. A multi-stage build is carrying out just the bookshelf, and leaving the workshop behind.
+</Callout>
+
+## What breaks
+
+| What you see | What's really happening | Fix |
+| --- | --- | --- |
+| A tiny service in a 1+ GB image | The full base image ships compilers and tools | A slim, Alpine or distroless runtime stage |
+| `RUN rm -rf …` didn't shrink the image | Whiteouts hide files; the bytes stay in earlier layers | Remove in the same `RUN`, or use multi-stage |
+| TypeScript and test tools in production | `npm install` without `--omit=dev` in the final image | A `prod-deps` stage with `npm ci --omit=dev` |
+| `exec …: no such file or directory` for a file that exists | A glibc binary on musl (Alpine), or the reverse | Build native code in the same base you run on |
+| `exec: "sh": executable file not found in $PATH` | Distroless has no shell | `:debug` images, or a debug container sharing its namespaces |
+| Hundreds of scanner findings | Hundreds of OS packages you don't use | Fewer packages: slim, Alpine or distroless |
+| Slow deploys and scale-ups | Every new node downloads the compressed image | Shrink CONTENT SIZE; keep stable layers first so they're shared |
+
+## Field notes: putting an image on a diet
+
+<Steps>
+<Step title="Measure the three sizes">
+`docker image ls` for download and disk, and the sum of `docker history --human=false --format '{{.Size}}' <image>` for the files. Decide which one you're trying to reduce: usually the download.
+</Step>
+<Step title="Find the fat layers">
+`docker history <image>` lists every step with its size. Usually one or two layers are most of it: the base image's toolchain, or an install step. The open-source tool `dive` shows what's inside each layer, file by file.
+</Step>
+<Step title="Check what the base image brings">
+Run the base with a shell and look: `docker run --rm node:24 which gcc make git`. If it has compilers you don't need at runtime, you want a different final stage.
+</Step>
+<Step title="Split building from running">
+A multi-stage Dockerfile: build with everything, then copy only the output and production dependencies into a small final stage. `npm ci --omit=dev` and `npm cache clean --force` in the same `RUN`.
+</Step>
+<Step title="Keep the context clean">
+`.dockerignore` with `node_modules`, `.git`, `dist`, `.env`, test fixtures. What isn't in the context can't be copied into a layer by accident.
+</Step>
+<Step title="Test the small image like production">
+Alpine changes the C library, distroless removes the shell. Run your tests, health checks and native modules against the final image, not just the build stage.
+</Step>
+</Steps>
+
+## What developers often get wrong
+
+**"Deleting files later makes the image smaller."** Later layers can only hide files. The bytes still ship.
+
+**"The image is small because Docker Hub says 60 MB."** That's the compressed download. The container's files are about three times that.
+
+**"DISK USAGE is the image's real size."** On the containerd store it's the files plus the compressed copies, both kept on disk.
+
+**"Alpine is always the right choice."** It's small, but musl changes how native code and some DNS edge cases behave. Slim is often the safer default.
+
+**"Distroless is just smaller."** Its real value is what's missing: a shell and a package manager. That's also why you need a debugging plan.
+
+**"The base image doesn't matter, my code is small."** In our naive image, the code was 8 kB of 1,278 MB.
+
+## Summary
+
+<FiveQuestions
+  problem="Shipping only what the app needs to run, so images download fast, cost less to store, start quickly on new servers, and give attackers and scanners less to work with."
+  sees="Images over a gigabyte for small services, DISK USAGE and CONTENT SIZE columns that disagree with each other and with the registry, delete steps that don't shrink anything, and long scanner reports."
+  underneath="An image is a stack of layers that only add; deleting writes whiteouts. The full node:24 base carries 619 MB of compilers and 194 MB of tools. Multi-stage builds copy only dist and production node_modules into a small final stage. An image has three sizes: unpacked files, compressed download, and on the containerd store a disk footprint that is both."
+  breaks="Bases built for compiling, dev dependencies and caches in the final stage, cleanup in separate layers, glibc binaries on musl, debugging a distroless image without a plan, and the distroless default user being root."
+  misconception="That deleting later shrinks the image, that the registry's number is the size, that DISK USAGE is the image itself, that Alpine always wins, and that distroless is only about size."
+/>
+
+## Test yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Where did most of the naive image's 1,278 MB come from?",
+      options: ["Our app's code", "The node:24 base: 619 MB of compilers and libraries, 194 MB of tools, 218 MB of Node.js", "Docker metadata", "Logs"],
+      answer: 1,
+      why: "docker history attributes it. Our compiled app was 8 kB; node_modules and the npm cache added 56 MB.",
+    },
+    {
+      q: "Why did RUN rm -rf /root/.npm node_modules/typescript make the image 17 kB bigger?",
+      options: ["rm failed", "A later layer can only add whiteout markers; the deleted bytes stay in the earlier layer", "Docker compresses deleted files", "npm recreated the cache"],
+      answer: 1,
+      why: "Layers only add. Remove files in the same RUN that created them, or don't put them in the final stage.",
+    },
+    {
+      q: "On the containerd image store, what does DISK USAGE measure?",
+      options: ["Only the compressed layers", "The unpacked files plus the compressed layers, both kept on disk", "Only the files a container sees", "The registry's size"],
+      answer: 1,
+      why: "For every image we checked, DISK USAGE equalled the sum of docker history's sizes plus CONTENT SIZE.",
+    },
+    {
+      q: "What does a multi-stage build let you leave behind?",
+      options: ["Nothing; it only speeds builds up", "Build tools, dev dependencies and caches, since only what you COPY --from reaches the final stage", "The Node.js runtime", "Environment variables"],
+      answer: 1,
+      why: "Our final stage got dist and 16.7 MB of production node_modules instead of 56.3 MB of everything.",
+    },
+    {
+      q: "A binary copied into an Alpine image fails with 'exec …: no such file or directory', but the file exists. Why?",
+      options: ["Wrong permissions", "It's linked against glibc, and its loader doesn't exist on musl-based Alpine", "The file is corrupt", "PATH is wrong"],
+      answer: 1,
+      why: "The missing file is the dynamic loader, /lib64/ld-linux-x86-64.so.2, not the binary.",
+    },
+    {
+      q: "Why can't you docker exec a shell into a distroless container?",
+      options: ["exec is disabled", "There is no shell in the image", "It needs root", "Distroless blocks Docker"],
+      answer: 1,
+      why: "exec: \"sh\": executable file not found in $PATH. Use a :debug image or a debug container sharing its namespaces.",
+    },
+    {
+      q: "In the Alpine and distroless images, what was the biggest single component?",
+      options: ["node_modules", "Node.js itself, 127–167 MB", "The OS packages", "dist"],
+      answer: 1,
+      why: "Below a point you're trimming the runtime, not your image.",
+    },
+    {
+      q: "Which number decides how long a new server waits to pull your image?",
+      options: ["DISK USAGE", "CONTENT SIZE, the compressed layers", "The files in the image", "The SBOM size"],
+      answer: 1,
+      why: "Pulls move compressed layers: 425 MB for the naive image, 57.6 MB for distroless.",
+    },
+  ]}
+/>
+
+## Interview questions you should be able to answer
+
+<Interview>
+<Question q="How would you reduce the size of a Node.js Docker image?">
+Use a multi-stage build: compile in a stage with dev dependencies, install production-only dependencies with npm ci --omit=dev in another, and copy just the build output and that node_modules into a small runtime base such as node:slim, Alpine or distroless. Keep a .dockerignore, clean package caches in the same RUN that creates them, and check docker history for the fat layers. Then verify the final image actually runs, since smaller bases change the C library or remove the shell.
+</Question>
+<Question q="Why doesn't deleting files in a later Dockerfile step reduce image size?">
+Images are stacks of immutable layers. A later layer can't modify earlier ones; deleting a file records a whiteout that hides it in the merged view, but the bytes remain in the layer where they were written and are still pushed and pulled. Delete in the same RUN that created the files, or avoid creating them in the final stage at all.
+</Question>
+<Question q="What are the trade-offs between slim, Alpine and distroless base images?">
+Slim Debian keeps glibc and a package manager, so it's compatible with most binaries and easy to debug, at moderate size. Alpine is smaller but uses musl, which breaks glibc-compiled binaries and native modules unless built for it, and has some behaviour differences. Distroless removes the shell and package manager, which shrinks the attack surface and scanner noise, but makes interactive debugging harder and runs as root by default unless you choose the nonroot user.
+</Question>
+<Question q="docker image ls shows DISK USAGE 1.7GB and CONTENT SIZE 425MB. What do they mean?">
+CONTENT SIZE is the compressed layer data, what registries store and pulls download. On the containerd image store, Docker keeps those compressed layers and also the unpacked files, and DISK USAGE is the two together. The files a container actually sees are the unpacked layers, the sum of docker history's sizes, 1,278 MB here.
+</Question>
+<Question q="How do you debug a container built from a distroless image?">
+Use the image's :debug variant, which includes a BusyBox shell, in non-production environments; or start a separate debugging container that joins the target's namespaces, for example with --pid container:name and --network container:name, bringing its own tools; or use docker debug where available. Mostly, rely on good logs and health endpoints, since you can't shell in.
+</Question>
+<Question q="Why does image size matter beyond disk space?">
+Every new node pulls the compressed image before the container can start, so size directly delays deploys, rollbacks and autoscaling. Registries charge for storage and egress. And every extra OS package is potential attack surface and scanner noise, so smaller images are faster to patch and easier to keep at zero known vulnerabilities.
+</Question>
+</Interview>
+
+## What's next
+
+The image is the same everywhere you run it. What's different is everything around it, starting with the network: how does a container get an address, and when your app connects to `db`, who answers? Next: **[Your Containers Find Each Other by Name. Who Answers?](/posts/containers-find-each-other-by-name/)**
+
+### Sources and further reading
+
+- Docker docs: [Multi-stage builds](https://docs.docker.com/build/building/multi-stage/)
+- Docker docs: [containerd image store](https://docs.docker.com/engine/storage/containerd/), on keeping compressed and uncompressed layers
+- Docker docs: [Storage drivers and layers](https://docs.docker.com/engine/storage/drivers/), including how deletions are recorded
+- Docker docs: [Building best practices](https://docs.docker.com/build/building/best-practices/), on choosing a base image
+- GoogleContainerTools: [distroless](https://github.com/GoogleContainerTools/distroless), including the debug and nonroot variants
+- Alpine Linux: [musl](https://wiki.musl-libc.org/functional-differences-from-glibc.html), on functional differences from glibc
+- [dive](https://github.com/wagoodman/dive), a tool for exploring the files in each layer
