@@ -795,6 +795,26 @@ export const glossary = {
     term: "Split brain",
     def: "Two servers that each believe they're the primary and both accept writes, so their data drifts apart.",
   },
+  "security-advisory": {
+    term: "Security advisory",
+    def: "A public notice that some versions of a package have a known security bug: which versions, how serious, and which version fixes it, if one does. npm and pnpm audit read GitHub's advisories, whose IDs start with GHSA.",
+  },
+  cve: {
+    term: "CVE",
+    def: "A public ID such as CVE-2026-41907 that names one security bug, so every advisory database and scanner can talk about the same problem.",
+  },
+  semver: {
+    term: "Semantic versioning",
+    def: "The MAJOR.MINOR.PATCH numbering most packages use. A new major version (6 → 7) is allowed to break your code; minor and patch releases aren't supposed to.",
+  },
+  "dependency-override": {
+    term: "Override",
+    def: "A rule in your project that swaps a package's version anywhere in the tree, even deep inside someone else's dependencies. npm reads it from package.json; pnpm 12 reads its own from pnpm-workspace.yaml.",
+  },
+  "vulnerability-scanner": {
+    term: "Vulnerability scanner",
+    def: "A tool such as Trivy that lists the packages in a project or an image, then looks each one up in a database of known security bugs. Scanners differ in which files they read and which database they use.",
+  },
 } as const;
 
 export type GlossaryId = keyof typeof glossary;
