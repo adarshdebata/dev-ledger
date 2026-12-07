@@ -412,3 +412,203 @@ export const INDEX: StackData = {
     },
   ],
 };
+
+/* ------------------------------------------------------------------ connections and the pool */
+
+const POOL10 = "pool: 10 connections";
+const WAITING = "requests waiting for a connection";
+const PG_SESSIONS = "Postgres: this app's sessions";
+const FAST = "the fast lookup itself";
+
+export const POOL: StackData = {
+  title: "The pool between your app and Postgres",
+  sub: "node-postgres 8.23 Pool · PostgreSQL 18.7 · max_connections = 100",
+  rowsTitle: "Where the requests are",
+  termTitle: "The app's log and pg_stat_activity",
+  sizeMax: 12024,
+  scenarios: [
+    {
+      id: "slow",
+      label: "Slow queries",
+      intro:
+        "A pool of 10 connections with `connectionTimeoutMillis: 2000`. Ten slow requests arrive (a report, here `SELECT pg_sleep(4)`), then twenty fast ones: lookups by primary key.",
+      start: [
+        { label: POOL10, badge: { text: "10 idle", tone: "ok" }, tone: "ok" },
+        { label: WAITING, badge: { text: "0" }, tone: "muted" },
+        { label: PG_SESSIONS, badge: { text: "idle" }, tone: "muted" },
+      ],
+      steps: [
+        {
+          title: "Ten slow requests take every connection",
+          caption: "Each request borrows a connection for as long as its query runs. Ten four-second queries hold all ten for four seconds.",
+          rows: [
+            { label: POOL10, detail: "each one running SELECT pg_sleep(4)", badge: { text: "10 busy", tone: "warn" }, tone: "warn" },
+            { label: WAITING, badge: { text: "0" }, tone: "muted" },
+            { label: PG_SESSIONS, detail: "waiting on Timeout: PgSleep", badge: { text: "10 active, asleep" }, tone: "muted" },
+          ],
+          meter: { label: "requests waiting", value: 0, max: 20, unit: "" },
+          term: ["# 10 × pool.query(\"SELECT pg_sleep(4)\")"],
+        },
+        {
+          title: "Twenty fast requests queue at the pool",
+          caption:
+            "There's no connection to lend, so the requests wait inside the app. They never reach Postgres, which has ten sleeping sessions and nothing else to do.",
+          rows: [
+            { label: POOL10, badge: { text: "10 busy", tone: "warn" }, tone: "warn" },
+            { label: WAITING, detail: "inside the app, in the pool's queue", badge: { text: "20", tone: "bad" }, tone: "bad" },
+            { label: PG_SESSIONS, badge: { text: "10 active, asleep" }, tone: "muted" },
+            { label: FAST, detail: "SELECT id, amount FROM orders WHERE id = $1", badge: { text: "not sent yet", tone: "warn" }, tone: "warn" },
+          ],
+          meter: { label: "requests waiting", value: 20, max: 20, unit: "" },
+          term: ["at 1 s: pool total=10 idle=0 waiting=20", "at 1 s, pg_stat_activity for 'api':", '  [{"state":"active","n":10,"waiting_on":"Timeout: PgSleep"}]'],
+        },
+        {
+          title: "After two seconds, every one gives up",
+          caption: "`connectionTimeoutMillis` ran out. Twenty lookups that would each take a millisecond failed, and the database never saw them.",
+          rows: [
+            { label: POOL10, badge: { text: "10 busy", tone: "warn" }, tone: "warn" },
+            { label: WAITING, badge: { text: "0: all failed", tone: "bad" }, tone: "bad" },
+            { label: PG_SESSIONS, badge: { text: "10 active, asleep" }, tone: "muted" },
+            { label: FAST, badge: { text: "never sent", tone: "bad" }, tone: "bad" },
+          ],
+          meter: { label: "requests waiting", value: 0, max: 20, unit: "" },
+          term: ["! Error: timeout exceeded when trying to connect   (after 2014.7 ms)", "fast requests: 20 × timeout exceeded when trying to connect"],
+          result: { ok: false, text: "20 timeouts · Postgres idle" },
+        },
+        {
+          title: "Without a timeout, they wait their turn",
+          caption:
+            "With no `connectionTimeoutMillis` (node-postgres waits forever by default), all twenty succeeded, each after about 3.9 seconds: the time it took the slow requests to give their connections back.",
+          rows: [
+            { label: POOL10, badge: { text: "freed at 4 s", tone: "ok" }, tone: "ok" },
+            { label: WAITING, badge: { text: "0" }, tone: "muted" },
+            { label: FAST, badge: { text: "3.9 s each", tone: "warn" }, tone: "warn" },
+          ],
+          term: ["same, no connectionTimeoutMillis: all 20 succeeded; fastest 3865 ms, slowest 3872 ms"],
+          result: { ok: false, text: "a 1 ms lookup took 3.9 s" },
+        },
+      ],
+    },
+    {
+      id: "leak",
+      label: "A leaked connection",
+      intro:
+        "A pool of 5. The handler borrows a connection, starts a transaction, and throws an error halfway: the payment provider said no. The error path never calls `release()`.",
+      start: [
+        { label: "pool: 5 connections", badge: { text: "5 free", tone: "ok" }, tone: "ok" },
+        { label: PG_SESSIONS, badge: { text: "none" }, tone: "muted" },
+      ],
+      steps: [
+        {
+          title: "Request 1 fails, and keeps its connection",
+          caption: "The error is logged and the user gets a 500. The connection is still checked out, with an open transaction, and nothing will ever give it back.",
+          rows: [
+            { label: "pool: 5 connections", detail: "1 leaked, 4 free", badge: { text: "1 leaked", tone: "warn" }, tone: "warn" },
+            { label: PG_SESSIONS, badge: { text: "1 idle in transaction", tone: "warn" }, tone: "warn" },
+          ],
+          meter: { label: "connections leaked", value: 1, max: 5, unit: "" },
+          term: ["request 1: payment provider said no (25.4 ms) · pool total=1 idle=0 waiting=0"],
+        },
+        {
+          title: "Four more failures, four more leaks",
+          caption: "Each failed request takes a connection with it. After five, the pool has none left.",
+          rows: [
+            { label: "pool: 5 connections", badge: { text: "5 leaked", tone: "bad" }, tone: "bad" },
+            { label: PG_SESSIONS, detail: "each holding its transaction open", badge: { text: "5 idle in transaction", tone: "bad" }, tone: "bad" },
+          ],
+          meter: { label: "connections leaked", value: 5, max: 5, unit: "" },
+          term: ["request 5: payment provider said no (26.0 ms) · pool total=5 idle=0 waiting=0", "pg_stat_activity for 'leaky':", '  [{"state":"idle in transaction","n":5,"waiting_on":"Client: ClientRead"}]'],
+        },
+        {
+          title: "Now every request fails, healthy ones too",
+          caption: "Request 6 waits for a connection that will never come back, and times out. So does a plain `SELECT 1`. The pool stays dead until the process restarts.",
+          rows: [
+            { label: "pool: 5 connections", badge: { text: "5 leaked", tone: "bad" }, tone: "bad" },
+            { label: PG_SESSIONS, badge: { text: "5 idle in transaction", tone: "bad" }, tone: "bad" },
+            { label: "SELECT 1", badge: { text: "timeout", tone: "bad" }, tone: "bad" },
+          ],
+          meter: { label: "connections leaked", value: 5, max: 5, unit: "" },
+          term: ["request 6: timeout exceeded when trying to connect (2006.5 ms)", "a healthy request after that: ERROR timeout exceeded when trying to connect (2000.6 ms)"],
+          result: { ok: false, text: "5 errors killed the pool for good" },
+        },
+        {
+          title: "The fix: release in finally",
+          caption: "Roll back on error and release in `finally`, whatever happens. Fifty failures later, the pool was fine: one idle connection, ready.",
+          rows: [
+            { label: "pool: 5 connections", badge: { text: "1 open, idle", tone: "ok" }, tone: "ok" },
+            { label: PG_SESSIONS, badge: { text: "1 idle", tone: "ok" }, tone: "ok" },
+            { label: "SELECT 1", badge: { text: "53 ms", tone: "ok" }, tone: "ok" },
+          ],
+          meter: { label: "connections leaked", value: 0, max: 5, unit: "" },
+          term: ["with try/finally: 50 failed requests, then SELECT 1 in 53.4 ms · pool total=1 idle=1"],
+          result: { ok: true, text: "errors no longer cost a connection" },
+        },
+      ],
+    },
+    {
+      id: "n-plus-one",
+      label: "N+1 queries",
+      intro: "A page shows the 50 latest orders with each customer's name. Three ways to fetch it, through the same pool of 10.",
+      steps: [
+        {
+          title: "N+1: one query, then one per order",
+          caption: "Fetch 50 orders, then loop over them and fetch each customer. Every query is a round trip to Postgres, and the page holds a connection for all of them.",
+          rows: [
+            { label: "SELECT 50 orders", badge: { text: "1 query" }, tone: "muted" },
+            { label: "SELECT name FROM customers WHERE id = $1", detail: "once per order, in a loop", badge: { text: "50 queries", tone: "bad" }, tone: "bad" },
+          ],
+          term: ["N+1: 51 queries per page, median 198.6 ms (min 127.9, max 606.6)"],
+        },
+        {
+          title: "A JOIN, or two queries",
+          caption: "One JOIN does it in one round trip; two queries (the orders, then all their customers with `= ANY($1)`) in two.",
+          rows: [
+            { label: "SELECT … FROM orders JOIN customers …", badge: { text: "1 query · 10.9 ms", tone: "ok" }, tone: "ok" },
+            { label: "orders, then customers WHERE id = ANY($1)", badge: { text: "2 queries · 9.7 ms", tone: "ok" }, tone: "ok" },
+          ],
+          term: ["JOIN: 1 queries per page, median 10.9 ms", "two queries (IN list): 2 queries per page, median 9.7 ms"],
+        },
+        {
+          title: "100 pages at once",
+          caption: "With many users, the cost isn't only latency: N+1 holds a pool connection 18 times longer per page, so everyone else waits for connections.",
+          rows: [
+            { label: "N+1", size: 12024, sizeLabel: "12,024 ms", tone: "bad" },
+            { label: "JOIN", size: 520, sizeLabel: "520 ms", tone: "teal" },
+          ],
+          term: ["N+1: 100 pages at once through a pool of 10: 12024.1 ms", "JOIN: 100 pages at once through a pool of 10: 520.4 ms"],
+          result: { ok: false, text: "23 times longer for the same 100 pages" },
+        },
+      ],
+    },
+    {
+      id: "max",
+      label: "max_connections",
+      intro: "Behind every pool is the database's own limit. Postgres allows 100 connections by default, and keeps 3 of them for superusers.",
+      steps: [
+        {
+          title: "The app's role hits the wall at 96",
+          caption: "One admin session was already open. The app's role got 96 more; the next one was refused, because the last 3 slots are reserved for superusers.",
+          rows: [
+            { label: "max_connections", badge: { text: "100" }, tone: "muted" },
+            { label: "superuser_reserved_connections", badge: { text: "3" }, tone: "muted" },
+            { label: "app role", badge: { text: "96 open", tone: "warn" }, tone: "warn" },
+          ],
+          meter: { label: "connections", value: 97, max: 100, unit: "" },
+          term: ["client connections before: 1; opened as 'app': 96", "! app connection 97: ERROR remaining connection slots are reserved for roles with the SUPERUSER attribute (SQLSTATE 53300)"],
+        },
+        {
+          title: "Superusers get the last 3, then nobody",
+          caption: "The reserved slots exist so an administrator can still log in and fix things when the app has used up the rest.",
+          rows: [
+            { label: "max_connections", badge: { text: "100" }, tone: "muted" },
+            { label: "superuser_reserved_connections", badge: { text: "3 used", tone: "warn" }, tone: "warn" },
+            { label: "app role", badge: { text: "96 open", tone: "warn" }, tone: "warn" },
+          ],
+          meter: { label: "connections", value: 100, max: 100, unit: "" },
+          term: ["then as superuser: 3 more", "! superuser connection 4: ERROR sorry, too many clients already (SQLSTATE 53300)"],
+          result: { ok: false, text: "100 of 100" },
+        },
+      ],
+    },
+  ],
+};
