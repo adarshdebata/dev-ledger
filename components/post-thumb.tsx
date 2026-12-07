@@ -516,6 +516,33 @@ const MOTIFS: Record<Motif, React.ReactNode> = {
       ))}
     </>
   ),
+  // A B-tree: a root, two internal pages and four leaves, with the path down to one key lit up.
+  btree: (
+    <>
+      <path d="M80 20 L44 38 M44 50 L23 68 M44 50 L57 68 M116 50 L129 68" strokeWidth="1.4" className="stroke-line-strong" />
+      <path d="M80 20 L116 38 M116 50 L95 68" strokeWidth="1.6" strokeDasharray="3 3" className="thumb-flow stroke-teal-soft" />
+      {(
+        [
+          [66, 8, true],
+          [30, 38, false],
+          [102, 38, true],
+          [10, 68, false],
+          [44, 68, false],
+          [82, 68, true],
+          [116, 68, false],
+        ] as const
+      ).map(([x, y, lit]) => (
+        <g key={`${x}-${y}`}>
+          <rect x={x} y={y} width={y === 68 ? 26 : 28} height="12" rx="3" strokeWidth="1.5" className={lit ? "fill-teal-tint stroke-teal-soft" : "fill-card stroke-line-strong"} />
+          {[0, 1].map((i) => (
+            <rect key={i} x={x + 5 + i * 9} y={y + 5} width="6" height="2" rx="1" className={lit ? "fill-teal-soft" : "fill-line-strong"} />
+          ))}
+        </g>
+      ))}
+      <path d="M95 80 V86" strokeWidth="1.6" strokeDasharray="2 2" className="stroke-accent-soft" />
+      <circle cx="95" cy="90" r="3.5" className="thumb-pulse fill-accent-soft" />
+    </>
+  ),
   // A project, its packages, and the one shared store they all link into.
   deps: (
     <>
