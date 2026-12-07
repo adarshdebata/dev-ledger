@@ -783,6 +783,18 @@ export const glossary = {
     term: "Failover",
     def: "Making a replica the new primary when the primary fails. With asynchronous replication, commits it hadn't received yet are lost.",
   },
+  "synchronous-replication": {
+    term: "Synchronous replication",
+    def: "The primary waits until a replica confirms it has a transaction's WAL, or has applied it, before telling the client that COMMIT succeeded.",
+  },
+  "replication-slot": {
+    term: "Replication slot",
+    def: "A bookmark on the primary for one replica: the primary keeps all the WAL that replica hasn't received yet, however long it stays away.",
+  },
+  "split-brain": {
+    term: "Split brain",
+    def: "Two servers that each believe they're the primary and both accept writes, so their data drifts apart.",
+  },
 } as const;
 
 export type GlossaryId = keyof typeof glossary;
