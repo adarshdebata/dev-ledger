@@ -1,0 +1,317 @@
+---
+title: "Your Database Is Fine. Why Is Your App Timing Out?"
+subtitle: "Twenty one-row lookups failed with 'timeout exceeded when trying to connect' while Postgres sat with ten sleeping sessions and nothing else to do. The queries never reached it. We measured what a connection costs, emptied a connection pool three different ways, and hit the max_connections wall."
+date: 2026-12-07
+series: 4
+roadmap: [76, 77, 78]
+tags: [databases, postgres, connection-pool, performance, debugging]
+author: adarshdebata
+thumb: pool
+summary: "Opening a Postgres connection starts a new server process: 22.8 ms here, against 1.9 ms for a query on a connection you already have, so apps keep a pool and borrow from it. A pool has a fixed number of connections. Ten slow requests took all ten, and twenty fast lookups waited at the pool and failed after two seconds with 'timeout exceeded when trying to connect', while Postgres had nothing to do. An error path that skipped release() leaked a connection per failure: five failures killed a pool of five for good, leaving five sessions idle in transaction. N+1 queries kept the pool busy 18 times longer per page: 100 pages took 12 s instead of 0.52 s. And max_connections (100) stopped the app's role at 96, with the last 3 slots kept for superusers."
+---
+
+**You use it every day. But do you actually know what happens underneath?** [The last post](/posts/your-query-is-stuck/) was about queries waiting for each other inside Postgres. This one is about requests that never get that far: they wait inside your app, for a connection, and time out while the database has nothing to do.
+
+## What you see
+
+The app starts timing out. Not the slow report page: the simple ones, lookups by primary key. The database dashboard looks healthy: low CPU, no slow queries except the usual report. The app's log says:
+
+```text title="the app's log (real output, shortened)"
+Error: timeout exceeded when trying to connect
+Error: timeout exceeded when trying to connect
+… 20 of them, each after about 2,000 ms
+```
+
+And here's what Postgres was doing at that moment:
+
+```text title="pool and pg_stat_activity, one second in (real output)"
+at 1 s: pool total=10 idle=0 waiting=20
+at 1 s, pg_stat_activity for 'api': [{"state":"active","n":10,"waiting_on":"Timeout: PgSleep"}]
+```
+
+Ten sessions, all sleeping. That's a slow report in our test: ten requests running `SELECT pg_sleep(4)`.
+
+<Predict
+  question="Twenty lookups by primary key failed after two seconds. How long did Postgres spend running them?"
+  options={[
+    "Two seconds each",
+    "About a millisecond each: it's an index lookup",
+    "No time at all: they never reached Postgres",
+    "Four seconds, behind the pg_sleep queries",
+  ]}
+  answer={2}
+>
+**None.** The error isn't from Postgres. It's from the app's connection pool: all ten of its connections were lent out to the slow requests, so the twenty lookups waited in a queue inside the app, and gave up after `connectionTimeoutMillis`, two seconds. Postgres never saw them.
+</Predict>
+
+## What's underneath
+
+### A connection is a process
+
+As [the first post this week](/posts/you-ran-select/) showed, every connection to Postgres gets its own <Term id="backend-process">server process</Term>. Opening one means a TCP connection, often a [TLS handshake](/posts/tcp-and-tls-handshakes/), logging in, and Postgres starting that process. We measured it, on a laptop with Postgres in Docker, no TLS:
+
+```text title="a new connection each time, against one kept open (real output)"
+connect + SELECT 1 + disconnect, 20 times: median 22.80 ms, min 18.02, max 44.00
+SELECT 1 on a pooled connection, 20 times: median 1.90 ms, min 1.12, max 2.83
+```
+
+Twelve times slower, before any real work, and that's with the database on the same machine. Across a network with TLS, connecting costs several more <Term id="round-trip">round trips</Term>.
+
+### So apps keep a pool
+
+A <Term id="connection-pool">connection pool</Term> opens a few connections and lends them out. Your code borrows one for a query or a transaction and gives it back; the next request reuses it. In node-postgres, `pool.query()` borrows and returns for you; `pool.connect()` hands you a connection that you must give back yourself with `release()`.
+
+A pool has a fixed size, `max` (10 by default in node-postgres). When every connection is lent out, the next request waits in the pool's own queue. That queue is invisible to Postgres, and it's where all three failures in this post happen.
+
+### When slow work empties the pool
+
+Back to the outage. Ten report requests borrowed all ten connections for four seconds each. Twenty lookups arrived and joined the pool's queue:
+
+- With `connectionTimeoutMillis: 2000`, all twenty failed after 2,014 ms: `timeout exceeded when trying to connect`.
+- With no timeout, node-postgres's default, all twenty succeeded, each after about 3.9 seconds: the time it took the reports to give their connections back.
+
+Either way, a lookup that takes a millisecond in Postgres took seconds or failed, because it shared a pool with slow work. Connections are held for as long as the slowest thing done with them. Keep slow work like reports, exports and long transactions on a separate pool (or a [replica](/posts/replica-shows-old-data/)), and cap it with `statement_timeout`.
+
+### A leaked connection
+
+The pool only works if every borrowed connection comes back. Here's a handler with a bug that's easy to write:
+
+```js title="a handler that leaks a connection on every error"
+const client = await pool.connect();
+await client.query("BEGIN");
+await client.query("SELECT balance FROM accounts WHERE id = $1", [id]);
+await chargeCard(); // throws: "payment provider said no"
+await client.query("COMMIT");
+client.release(); // never reached when chargeCard() throws
+```
+
+We ran it with a pool of 5, and made the payment step fail every time:
+
+```text title="seven requests through a pool of 5 (real output)"
+request 1: payment provider said no (25.4 ms) · pool total=1 idle=0 waiting=0
+request 2: payment provider said no (21.0 ms) · pool total=2 idle=0 waiting=0
+request 3: payment provider said no (19.9 ms) · pool total=3 idle=0 waiting=0
+request 4: payment provider said no (22.9 ms) · pool total=4 idle=0 waiting=0
+request 5: payment provider said no (26.0 ms) · pool total=5 idle=0 waiting=0
+request 6: timeout exceeded when trying to connect (2006.5 ms) · pool total=5 idle=0 waiting=0
+request 7: timeout exceeded when trying to connect (2006.7 ms) · pool total=5 idle=0 waiting=0
+pg_stat_activity for 'leaky': [{"state":"idle in transaction","n":5,"waiting_on":"Client: ClientRead"}]
+```
+
+Five errors, and the pool was dead: every later request, even a plain `SELECT 1`, timed out, and would until the process restarted. In Postgres, five sessions sat <Term id="idle-in-transaction">idle in transaction</Term>, which, as [the last post](/posts/your-query-is-stuck/) showed, means five transactions holding whatever locks they took. Even shutting the pool down hung: `pool.end()` waits for every connection to come back, and these never would.
+
+The [node-postgres docs](https://node-postgres.com/features/pooling) are blunt about it: "You must always return the client to the pool if you successfully check it out, regardless of whether or not there was an error". So:
+
+```js title="the same handler, with the connection always returned"
+const client = await pool.connect();
+try {
+  await client.query("BEGIN");
+  await client.query("SELECT balance FROM accounts WHERE id = $1", [id]);
+  await chargeCard();
+  await client.query("COMMIT");
+} catch (err) {
+  await client.query("ROLLBACK");
+  throw err;
+} finally {
+  client.release();
+}
+```
+
+Fifty failures later, the pool had one idle connection and answered a `SELECT 1` straight away. For single statements, `pool.query()` does the borrowing and returning itself, so there's nothing to forget.
+
+### N+1: one page, 51 round trips
+
+The third way to drain a pool is the slowest to notice. A page lists the 50 latest orders with each customer's name:
+
+```js title="the N+1 version: one query, then one per order"
+const { rows: orders } = await pool.query("SELECT id, customer_id, amount FROM orders ORDER BY id DESC LIMIT 50");
+for (const order of orders) {
+  const { rows } = await pool.query("SELECT name FROM customers WHERE id = $1", [order.customer_id]);
+  order.customer = rows[0].name;
+}
+```
+
+That's one query plus one per order: <Term id="n-plus-one">N+1</Term>. ORMs produce the same thing when a loop touches a relation that wasn't loaded up front. Each query is fast; there are just a lot of them, and each one is a round trip:
+
+| Version | Queries per page | Time per page (median of 20) | 100 pages at once, pool of 10 |
+| --- | --- | --- | --- |
+| N+1 | 51 | 198.6 ms | 12,024 ms |
+| One `JOIN` | 1 | 10.9 ms | 520 ms |
+| Two queries: orders, then `WHERE id = ANY($1)` | 2 | 9.7 ms | |
+
+Every one of those queries borrows a pool connection, so per page N+1 keeps the pool busy about 18 times longer, and under load everyone else waits for connections: the same 100 pages took 23 times longer.
+
+<PoolStack />
+
+### Behind every pool: max_connections
+
+Postgres has its own limit, `max_connections`, 100 by default, and keeps the last few slots for superusers so an administrator can still log in when everything else is full. We opened connections as a normal app role until it refused:
+
+```text title="opening connections until Postgres says no (real output)"
+client connections before: 1; opened as 'app': 96
+app connection 97: ERROR remaining connection slots are reserved for roles with the SUPERUSER attribute (SQLSTATE 53300)
+then as superuser: 3 more
+superuser connection 4: ERROR sorry, too many clients already (SQLSTATE 53300)
+```
+
+This is where pools and scaling collide. Every instance of your app has its own pool. Ten instances with a pool of 10 each is 100 connections, before any admin tool, migration or cron job connects. Scale out to handle more traffic, and the new instances can't connect at all.
+
+Raising `max_connections` isn't free either. Every connection is a server process, and memory for sorts and hashes (`work_mem`) is given out per process, per operation, so more connections means a bigger worst case. When you need many app instances, a separate connection pooler such as [PgBouncer](https://www.pgbouncer.org/) sits in front of Postgres and shares a small number of real connections among many clients.
+
+### How big should a pool be?
+
+Bigger isn't automatically better. A pool larger than what Postgres can run at once doesn't add capacity; it moves the queue from your app into the database, where the queries compete for the same CPU cores and disk. A widely used starting point, from the HikariCP project's [notes on pool sizing](https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing), is `connections = ((core_count * 2) + effective_spindle_count)` for the database server as a whole. Then divide that budget between your app instances, and measure: if requests keep waiting for connections while Postgres is idle, the problem is what holds the connections, not how many there are.
+
+<Callout type="story" title="Think of it like this">
+A restaurant with ten tables and a fast kitchen. The kitchen is Postgres; the tables are connections. Ten groups linger over coffee for an hour (slow reports), and the people at the door leave hungry while the cooks stand around. Some tables are never cleared after a group storms out without paying (leaked connections), so the restaurant shrinks every time it happens. And one waiter walks to the kitchen fifty-one times for one table's order (N+1), keeping that table busy all evening.
+</Callout>
+
+## What breaks
+
+| What you see | What's really happening | Fix |
+| --- | --- | --- |
+| `timeout exceeded when trying to connect` (node-postgres) | Every pool connection is busy or leaked; the request waited in the app and gave up | Find what's holding the connections: slow queries, leaks, long transactions |
+| Requests slow or failing while Postgres's CPU is low and its active sessions equal your pool size | Slow work holds every connection | A separate pool for slow work; `statement_timeout`; read from a replica |
+| The pool's idle count drops after errors and never recovers | Leaked connections: an error path skips `release()` | `try/finally`; `pool.query()` for single statements |
+| `idle in transaction` sessions from the app pile up | Leaked connections with open transactions, holding locks | The same fix; `idle_in_transaction_session_timeout` as a safety net |
+| A page runs the same small query dozens of times | N+1, from a loop or an ORM loading relations one by one | A `JOIN`, one `= ANY($1)` query, or the ORM's eager loading |
+| `sorry, too many clients already` | `max_connections` is used up | Smaller pools; fewer idle connections; a pooler such as PgBouncer |
+| `remaining connection slots are reserved for roles with the SUPERUSER attribute` | Only the superuser slots are left | The same |
+| Errors start when the app scales out | Instances × pool size is more than `max_connections` | Budget connections per instance; a pooler |
+
+## Field notes: is it the database or the pool?
+
+<Steps>
+<Step title="Watch the pool, not only the database">
+node-postgres exposes `pool.totalCount`, `pool.idleCount` and `pool.waitingCount`. Log them, or export them as metrics. `waitingCount` above zero for long means requests are queuing in your app.
+</Step>
+<Step title="Name every app's connections">
+Set `application_name` in each service's connection settings. Then `SELECT application_name, state, count(*) FROM pg_stat_activity GROUP BY 1, 2;` shows each app's connections as active, idle or idle in transaction.
+</Step>
+<Step title="Hunt leaks">
+Sessions from your app that are idle in transaction for a long time, or a pool whose idle count never recovers after errors. Find every `pool.connect()` and check that each path, errors included, ends in `release()`.
+</Step>
+<Step title="Count the queries per request">
+Log the number of queries a request makes, or look at `calls` in the `pg_stat_statements` extension. The same query running dozens of times per page is N+1.
+</Step>
+<Step title="Fail fast on both sides">
+Set `connectionTimeoutMillis` so a request fails clearly instead of hanging forever, and `statement_timeout` so one slow query can't hold a connection forever.
+</Step>
+<Step title="Add up your connections">
+Instances × pool size, plus migrations, cron jobs and admin tools, must stay below `max_connections`. Do the sum before the autoscaler does it for you.
+</Step>
+</Steps>
+
+## What developers often get wrong
+
+**"Timeouts mean the database is slow."** Our twenty timeouts never reached the database. They waited in the app for a connection.
+
+**"A bigger pool fixes timeouts."** If slow queries or leaks hold the connections, a bigger pool fills up a little later, and puts more load on Postgres while it does.
+
+**"Opening a connection per request is fine."** 22.8 ms against 1.9 ms here, plus a new server process every time.
+
+**"N+1 is only a problem on big pages."** Every query is a round trip, and holds a pool connection while it waits.
+
+**"If the request failed, the connection went back to the pool."** Only if your code gave it back.
+
+**"Just raise max_connections."** Each connection is a process with its own memory. A pooler in front usually helps more.
+
+## Summary
+
+<FiveQuestions
+  problem="Reusing a handful of expensive database connections across many requests, without letting any one request, bug or page hog them."
+  sees="'timeout exceeded when trying to connect' while the database looks idle, active sessions equal to the pool size, sessions idle in transaction, pages running dozens of queries, and 'too many clients' when the app scales out."
+  underneath="Each connection is a Postgres server process that takes tens of milliseconds to start. A pool keeps a fixed number open and lends them out; when all are lent, requests queue inside the app, where Postgres can't see them. Connections are held for as long as the slowest work done with them, and are returned only when the code releases them. Postgres caps the total with max_connections and keeps a few slots for superusers."
+  breaks="Slow queries starve fast ones of connections; an error path without release() leaks connections until the pool is dead; N+1 queries keep connections busy for dozens of round trips; instances × pool size can exceed max_connections."
+  misconception="That timeouts mean a slow database, that a bigger pool fixes them, that a connection per request is cheap, that N+1 only matters on big pages, that failed requests always return their connection, and that max_connections can simply be raised."
+/>
+
+## Test yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Twenty lookups failed with 'timeout exceeded when trying to connect' while Postgres had ten sleeping sessions. Where did the requests wait?",
+      options: ["In Postgres's lock queue", "In the app's connection pool, which had no free connection", "In the network", "In the operating system"],
+      answer: 1,
+      why: "All ten pool connections were lent to slow requests. The lookups never reached Postgres.",
+    },
+    {
+      q: "How much more did a new connection per query cost than a query on a pooled connection, here?",
+      options: ["About the same", "About 12 times: 22.8 ms against 1.9 ms", "Twice as much", "100 times"],
+      answer: 1,
+      why: "A new connection means a TCP connection, a login and a new server process, and more round trips with TLS.",
+    },
+    {
+      q: "Without connectionTimeoutMillis, what happened to the twenty lookups?",
+      options: ["They failed immediately", "They all succeeded, each after about 3.9 seconds", "They were sent straight to Postgres", "Half of them failed"],
+      answer: 1,
+      why: "node-postgres waits for a connection forever by default. They waited until the slow requests returned theirs.",
+    },
+    {
+      q: "A handler calls pool.connect() and skips release() when an error is thrown. With a pool of 5, what happened after five errors?",
+      options: ["Nothing: the pool replaced the connections", "Every later request timed out, and the database held five sessions idle in transaction", "Postgres closed the connections", "The pool grew to 10"],
+      answer: 1,
+      why: "Leaked connections never come back. Release in a finally block, or use pool.query() for single statements.",
+    },
+    {
+      q: "Why does N+1 hurt even when each query is fast?",
+      options: ["Each query takes a lock on the table", "Every query is a round trip, and each one borrows a pool connection", "Postgres can't cache small queries", "It only hurts with more than 1,000 rows"],
+      answer: 1,
+      why: "51 queries took 198.6 ms against 10.9 ms for one JOIN, and 100 pages took 12 s against 0.52 s.",
+    },
+    {
+      q: "With max_connections = 100 and 3 superuser slots, what did the 97th connection for the app's role get?",
+      options: ["A connection", "ERROR: remaining connection slots are reserved for roles with the SUPERUSER attribute", "It waited for a free slot", "sorry, too many clients already"],
+      answer: 1,
+      why: "One admin session plus 96 app connections left only the reserved slots. A superuser got 3 more, then 'too many clients'.",
+    },
+    {
+      q: "Ten app instances each have a pool of 10, and max_connections is 100. What happens when an eleventh instance starts?",
+      options: ["It shares the other pools", "Its connections are refused once the limit is reached", "Postgres raises the limit", "Nothing: idle connections don't count"],
+      answer: 1,
+      why: "Every connection counts, idle or not. Budget connections per instance, or put a pooler like PgBouncer in front.",
+    },
+    {
+      q: "Requests wait for connections and Postgres is idle. What should you look at first?",
+      options: ["Raising the pool size", "What is holding the connections: slow work, leaks, long transactions or N+1", "Adding CPU to Postgres", "Restarting Postgres"],
+      answer: 1,
+      why: "A bigger pool only fills up later. The fix is in what borrows the connections and for how long.",
+    },
+  ]}
+/>
+
+## Interview questions you should be able to answer
+
+<Interview>
+<Question q="Why do applications use a connection pool with Postgres?">
+Opening a connection is expensive: a TCP connection, often TLS, authentication, and a new server process on the Postgres side, so it costs tens of milliseconds and server memory each time. A pool keeps a small number of connections open and lends them to requests, so queries run on an already open connection. It also caps how many connections the app opens, which protects Postgres's max_connections limit.
+</Question>
+<Question q="Your app logs 'timeout exceeded when trying to connect', but the database looks healthy. What's going on and how do you debug it?">
+The pool has no free connection, so requests queue inside the app and give up. Something is holding the connections: slow queries, long transactions, leaked connections or N+1 patterns. Check the pool's counters (total, idle, waiting), and pg_stat_activity grouped by application_name and state: active sessions equal to the pool size point to slow work; sessions idle in transaction point to leaks or transactions held open across slow calls. Then fix what holds the connections, rather than only raising the pool size.
+</Question>
+<Question q="What is a connection leak, and how do you prevent one?">
+A connection checked out of the pool that is never returned, usually because an error path skips the release call. Each leak permanently shrinks the pool until requests can no longer get connections, and a leak inside a transaction also holds locks. Prevent it by releasing in a finally block, rolling back on error, using the pool's query method for single statements so release is automatic, and monitoring for idle-in-transaction sessions and pools whose idle count never recovers.
+</Question>
+<Question q="What is the N+1 query problem, and how do you fix it?">
+Fetching a list with one query and then running one more query per item to load related data, often hidden by an ORM's lazy loading in a loop. Each query is a network round trip and keeps a connection busy, so the page gets slower in proportion to the list and holds pool connections much longer. Fix it with a JOIN, a single query for all related rows using an IN or ANY list, or the ORM's eager-loading feature, and catch it by counting queries per request.
+</Question>
+<Question q="How would you size a connection pool, and what limits it?">
+Start from what the database can actually run in parallel, roughly a small multiple of its CPU cores, rather than from the number of concurrent users, because more connections than that only move the queue into the database. Divide that budget across app instances so instances times pool size plus admin, migration and job connections stays under max_connections. Then measure pool wait times and database load and adjust. If many instances need connections, use an external pooler such as PgBouncer.
+</Question>
+<Question q="What happens when Postgres reaches max_connections?">
+New connections are refused with SQLSTATE 53300. When only superuser_reserved_connections slots remain, normal roles get 'remaining connection slots are reserved for roles with the SUPERUSER attribute', and once those are used too, everyone gets 'sorry, too many clients already'. Existing connections keep working. Common causes are too many app instances with large pools, leaked or idle connections, and scaling out without a connection budget.
+</Question>
+</Interview>
+
+## What's next
+
+One way to take load off a busy database is to send reads somewhere else. Tomorrow: **You Just Saved It. Why Does the Page Still Show the Old Data?** Why databases come in pairs, how a replica copies the primary by replaying its write-ahead log, and why reading from it right after a write can show you the past.
+
+### Sources and further reading
+
+- node-postgres: [Pooling](https://node-postgres.com/features/pooling) and the [Pool API](https://node-postgres.com/apis/pool), including `connectionTimeoutMillis`, `totalCount`, `idleCount` and `waitingCount`
+- PostgreSQL docs: [connection settings](https://www.postgresql.org/docs/current/runtime-config-connection.html): `max_connections`, `superuser_reserved_connections`, `reserved_connections`
+- PostgreSQL docs: [pg_stat_activity](https://www.postgresql.org/docs/current/monitoring-stats.html)
+- HikariCP wiki: [About Pool Sizing](https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing)
+- [PgBouncer](https://www.pgbouncer.org/), a lightweight connection pooler for Postgres

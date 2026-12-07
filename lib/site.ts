@@ -228,6 +228,7 @@ export const weeks: Week[] = [
       {
         day: 6,
         title: "Your Database Is Fine. Why Is Your App Timing Out?",
+        slug: "database-fine-app-timing-out",
         about:
           "What a database connection really costs, why apps borrow them from a pool, how a few slow queries or one leaked connection empty that pool while the database sits idle, and the N+1 queries that make it worse.",
       },
