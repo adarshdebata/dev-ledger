@@ -1,0 +1,379 @@
+---
+title: "Two Requests Updated the Same Row. Which One Won?"
+subtitle: "100 withdrawals of 10 from an account holding 1,000. Every request said OK, and the balance ended at 880. We replayed the race one statement at a time, looked at the row versions inside the page, and measured five fixes, including one that needed 855 retries."
+date: 2026-12-07
+series: 4
+roadmap: [66, 67, 68, 70]
+tags: [databases, postgres, transactions, concurrency, debugging]
+author: adarshdebata
+thumb: row
+summary: "When two requests read the same row, each works out a new value in app code and writes it back, one write silently replaces the other: 100 concurrent withdrawals of 10 from 1,000 left 880, with no error anywhere. A transaction makes your statements all-or-nothing; it doesn't stop another transaction from reading the same value. Postgres keeps old row versions so readers never wait, while writers queue on a row lock, and an UPDATE that does its own arithmetic re-reads the newest row after the wait: 0, every time. SELECT … FOR UPDATE, a version column and Repeatable Read with retries also held. Read Committed and Repeatable Read both sold 101 of 100 seats; only Serializable refused, at COMMIT."
+---
+
+**You use it every day. But do you actually know what happens underneath?** [The last post](/posts/database-crashed-mid-write/) showed that a committed write survives a crash. This one is about writes that get committed, reported as successful, and still disappear, because another request replaced them a millisecond later. No crash, no error, no log line.
+
+## What you see
+
+A customer says they withdrew money twice in a row, and their balance only went down once. Your logs show both requests, and both returned 200. The database logged no errors. Here's a withdraw function that looks perfectly reasonable:
+
+```js title="withdraw(): looks fine, loses money"
+await db.query("BEGIN");
+const { rows } = await db.query("SELECT balance FROM accounts WHERE id = $1", [id]);
+const balance = Number(rows[0].balance);
+if (balance < amount) throw new Error("insufficient funds");
+await db.query("UPDATE accounts SET balance = $1 WHERE id = $2", [balance - amount, id]);
+await db.query("COMMIT");
+```
+
+We sent 100 withdrawals of 10 at once, through a pool of 10 connections, against an account holding 1,000. The balance should end at 0:
+
+```text title="100 withdrawals at once, run twice (real output)"
+read-modify-write: ok=100 insufficient=0 error=0 retries=0 final balance=880.00 (754 ms)
+read-modify-write, run 2: ok=100 insufficient=0 error=0 retries=0 final balance=860.00 (618 ms)
+```
+
+Every request was told it worked. The balance says 12 of them happened. The second run, 14. Test it with one request at a time and it's right every time.
+
+<Predict
+  question="Every withdrawal ran between BEGIN and COMMIT. Why didn't the transaction protect the balance?"
+  options={[
+    "The pool shared one transaction between requests",
+    "A transaction makes its own statements all-or-nothing; it doesn't stop another transaction from reading the same balance at the same moment",
+    "Postgres doesn't lock numeric columns",
+    "COMMIT doesn't wait for anything by default",
+  ]}
+  answer={1}
+>
+**A transaction is all-or-nothing, not alone.** Two requests both read 1,000 and both wrote 990. Neither write was wrong on its own, so nothing failed: two withdrawals, one recorded. With ten connections running at once, up to ten requests can be holding the same old number. This is a <Term id="lost-update">lost update</Term>.
+</Predict>
+
+## What's underneath
+
+### What a transaction does promise
+
+A <Term id="transaction">transaction</Term> groups statements so they succeed or fail together. A transfer shows why that matters. Here it is as two separate statements, to an account number that doesn't exist:
+
+```text title="a transfer as two separate statements (real output, shortened)"
+UPDATE accounts SET balance = balance - 300 WHERE id = 1   [UPDATE 1]
+UPDATE accounts SET balance = balance + 300 WHERE id = 3   [UPDATE 0]
+SELECT sum(balance) AS total FROM accounts  → 1200.00
+```
+
+The second UPDATE matched no row, and that isn't an error: `UPDATE 0` is a successful statement that changed nothing. 300 left one account and arrived nowhere. Inside `BEGIN … COMMIT`, with the code checking that each UPDATE changed exactly one row and calling `ROLLBACK` when one didn't, the total stayed at 1,500.
+
+Errors inside a transaction have a twist of their own:
+
+```text title="a CHECK fails in the middle of a transaction (real output, shortened)"
+BEGIN
+UPDATE accounts SET balance = balance + 2000 WHERE id = 1   [UPDATE 1]
+UPDATE accounts SET balance = balance - 2000 WHERE id = 2
+ERROR:  new row for relation "accounts" violates check constraint "accounts_balance_check"
+DETAIL:  Failing row contains (2, account 2, -1500.00, 1).
+SELECT balance FROM accounts WHERE id = 1
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+COMMIT   [ROLLBACK]
+```
+
+After an error, Postgres ignores everything until the transaction ends, and then `COMMIT` doesn't commit: it answers `ROLLBACK`. node-postgres didn't throw an error for that COMMIT; the only sign was the command name in the result. Code that catches an error in the middle of a transaction and carries on, such as an "insert it, and ignore duplicates" step, commits nothing at all and never finds out. Use `INSERT … ON CONFLICT DO NOTHING`, or a `SAVEPOINT`, instead of catching the error.
+
+Those are two of the four promises called <Term id="acid">ACID</Term>:
+
+| Promise | What it means | What we saw |
+| --- | --- | --- |
+| **A**tomicity | All of a transaction's changes, or none | The failed transfer undid both UPDATEs |
+| **C**onsistency | Rules declared in the database always hold | `CHECK (balance >= 0)` refused −1,500 |
+| **I**solation | Transactions don't trip over each other | Below: what this does and doesn't cover |
+| **D**urability | Committed means it survives a crash | [The last post](/posts/database-crashed-mid-write/) |
+
+The trap is the I. It sounds like "every transaction runs as if it were alone". At Postgres's default level it promises much less: you never see another transaction's *uncommitted* changes. It doesn't stop two transactions from reading the same committed value and both acting on it.
+
+### One row, two versions
+
+Why didn't the second request wait for the first? Look inside the table while an update is in progress. Request A has updated account 1 from 1,000 to 900 and hasn't committed yet. Request B reads the same row at that moment:
+
+```text title="B reads while A's UPDATE is not yet committed (real output, reformatted)"
+A: UPDATE accounts SET balance = balance - 100 WHERE id = 1   [UPDATE 1]
+A: SELECT pg_current_xact_id()  → 288337
+B: SELECT ctid, xmin, xmax, id, balance FROM accounts WHERE id = 1
+     ctid (0,1)   xmin 288336   xmax 288337   balance 1000.00
+```
+
+B got the old balance, immediately, without waiting. The page explains why: it now holds both versions of the row. We read it with the `pageinspect` extension:
+
+| Slot | Created by transaction | Ended by transaction | Newest version is at | What it is |
+| --- | --- | --- | --- | --- |
+| 1 | 288336 | 288337 | (0,3) | account 1, balance 1,000: the old version |
+| 2 | 288336 | none | (0,2) | account 2 |
+| 3 | 288337 | none | (0,3) | account 1, balance 900: A's new version |
+
+An UPDATE in Postgres doesn't change a row in place. It writes a new version of the row (slot 3) and marks the old one (slot 1) as ended by transaction 288337. Every query then picks the version that was committed as far as it's concerned: before A commits, B sees slot 1; after it, slot 3. This is <Term id="mvcc">MVCC</Term>, and [the docs](https://www.postgresql.org/docs/current/mvcc-intro.html) sum it up as "reading never blocks writing and writing never blocks reading".
+
+The old version stays in the page until <Term id="vacuum">VACUUM</Term> clears it, once no transaction can still need it. That's why a table that's updated often keeps growing unless vacuum keeps up.
+
+### Writers wait for writers
+
+Two writers can't both change one row. The second waits until the first one's transaction ends: every UPDATE and DELETE takes a <Term id="row-lock">row lock</Term>. Here B's UPDATE arrives while A holds the row, and we look at `pg_stat_activity` while it waits:
+
+```text title="pg_stat_activity while B waits (real output, reformatted)"
+ pid | who | state               | wait_event_type | wait_event    | blocked_by
+ 280 | A   | idle in transaction | Client          | ClientRead    | {}
+ 281 | B   | active              | Lock            | transactionid | {280}
+```
+
+A is <Term id="idle-in-transaction">idle in transaction</Term>: holding the lock, waiting for its app to send the next statement. B is waiting for A's transaction to finish, and `pg_blocking_pids` names A's process. When A committed, B's `UPDATE … SET balance = balance - 200` went ahead after 2,054 ms. Then Postgres did the important part: it re-read the row, now 900, and applied B's `- 200` to *that*. Final balance: 700, correct.
+
+Now the same wait, with the read-then-write code. B had read 1,000, worked out 800 in the app, and sent `SET balance = 800` while A held the row:
+
+```text title="the lock makes B wait; B still writes its old number (real output, shortened)"
+A: UPDATE accounts SET balance = $1 WHERE id = 1   -- $1 = 900   [UPDATE 1]
+B: UPDATE accounts SET balance = $1 WHERE id = 1   -- $1 = 800   [UPDATE 1] 1513.8 ms
+A: COMMIT
+after: SELECT balance FROM accounts WHERE id = 1  → 800.00
+```
+
+The lock did its job: B waited 1.5 seconds, until A's commit. Then B's statement ran, and B's statement said 800. Postgres re-read the row, but there was nothing to work out again: 800 is just a number. A wait can't fix a value that was calculated before the wait.
+
+Step through both, and the fixes, below.
+
+<SameRowFlow />
+
+### Isolation levels: what each transaction sees
+
+How much one transaction sees of the others is its <Term id="isolation-level">isolation level</Term>. Postgres has three that behave differently:
+
+| Level | A query sees what was committed before… | Read-then-write | The last seat |
+| --- | --- | --- | --- |
+| Read Committed, the default | …that statement started | The update is lost, silently | 101 of 100 seats sold |
+| Repeatable Read | …the transaction's first query | Refused: `could not serialize access due to concurrent update` | 101 of 100 seats sold |
+| Serializable | …the transaction's first query, and Postgres checks the result could have happened one at a time | Refused | 100: one COMMIT refused |
+
+The same SELECT, twice in one transaction, while B subtracts 100 in between:
+
+```text title="the same SELECT twice in one transaction (real output, shortened)"
+-- Read Committed
+A: SELECT balance FROM accounts WHERE id = 1  → 1000.00
+B: UPDATE accounts SET balance = balance - 100 WHERE id = 1
+A: SELECT balance FROM accounts WHERE id = 1  → 900.00
+-- Repeatable Read
+A: SELECT balance FROM accounts WHERE id = 1  → 900.00
+B: UPDATE accounts SET balance = balance - 100 WHERE id = 1
+A: SELECT balance FROM accounts WHERE id = 1  → 900.00     # the row is now 800
+```
+
+Under Read Committed, each statement takes a fresh look, so one transaction can see the number change under it. Repeatable Read keeps one <Term id="db-snapshot">snapshot</Term> for the whole transaction. Two details we checked:
+
+- **The snapshot starts at the first query, not at `BEGIN`.** When B's update landed between A's `BEGIN` and A's first SELECT, A saw it.
+- **Read Uncommitted is only a name.** A transaction at that level did not see B's uncommitted 600; it saw 700. [The docs](https://www.postgresql.org/docs/current/transaction-iso.html) say it plainly: Postgres's Read Uncommitted "behaves like Read Committed".
+
+### The last seat: a race no row lock can catch
+
+A show has 100 seats and 99 bookings. Two requests each count the bookings, see 99, and insert one more. They insert *different* rows, so there's no shared row to lock. Under Read Committed and under Repeatable Read, both committed: 101 bookings for 100 seats. Each transaction checked a rule, and the two together broke it. This is called write skew.
+
+Only Serializable caught it, and only at the end:
+
+```text title="the second COMMIT, at SERIALIZABLE (real output, shortened)"
+ERROR:  could not serialize access due to read/write dependencies among transactions
+DETAIL:  Reason code: Canceled on identification as a pivot, during commit attempt.
+HINT:  The transaction might succeed if retried.
+```
+
+Serializable keeps track of what each transaction *read*, not just what it wrote. A and B each read something the other one then changed, so no order of running them one at a time could give this result, and Postgres cancelled one of them.
+
+<Callout type="story" title="Think of it like this">
+Two cashiers share one cash box with a note on top: "1,000". Both read the note. Each takes 10 out, and each writes a fresh note: "990". Two withdrawals, one change to the note. Taking turns with the box doesn't help if each cashier wrote their new number before their turn came. What helps: whoever reads the note holds the box until they've written the new note (`FOR UPDATE`), or the note isn't rewritten at all, only crossed out with "−10" (`balance = balance - 10`).
+</Callout>
+
+### Five fixes, measured
+
+The same 100 withdrawals, 10 connections, each fix in turn (one run each):
+
+| Approach | Requests told OK | Final balance | Time for all 100 |
+| --- | --- | --- | --- |
+| Read, work it out in code, write (the bug) | 100 | 880 | 754 ms |
+| `SET balance = balance - 10 … WHERE balance >= 10` | 100 | 0 | 445 ms |
+| The same, with 150 requests | 100, and 50 "insufficient funds" | 0 | 481 ms |
+| `SELECT … FOR UPDATE`, then UPDATE | 100 | 0 | 1,007 ms |
+| Repeatable Read, no retry | 10, and 90 errors | 900 | |
+| Repeatable Read, retry on error 40001 | 100, after 855 retries | 0 | 1,589 ms |
+
+**1. Let the database do the arithmetic.** One statement checks and subtracts. With 150 requests and money for 100, exactly 100 succeeded and the balance stopped at 0:
+
+```js title="withdraw(): one statement, checked"
+const r = await db.query(
+  "UPDATE accounts SET balance = balance - $1 WHERE id = $2 AND balance >= $1",
+  [amount, id],
+);
+if (r.rowCount === 0) throw new Error("insufficient funds");
+```
+
+**2. Lock what you read: `SELECT … FOR UPDATE`.** For decisions too complex for a WHERE clause. The <Term id="select-for-update">FOR UPDATE</Term> read takes the row lock, so the next request waits at its SELECT and then reads the real balance. Requests queue, so it was the slowest correct option, and the transaction must stay short: no calls to other services while holding the lock.
+
+**3. Check a version on write.** Add a `version` column, and update only if it hasn't changed since you read it:
+
+```text title="a version column (real output, shortened)"
+A: SELECT balance, version FROM accounts WHERE id = 1  → 1000.00, 1
+B: SELECT balance, version FROM accounts WHERE id = 1  → 1000.00, 1
+A: UPDATE accounts SET balance = $1, version = version + 1 WHERE id = 1 AND version = $2   -- 900, 1   [UPDATE 1]
+B: UPDATE accounts SET balance = $1, version = version + 1 WHERE id = 1 AND version = $2   -- 800, 1   [UPDATE 0]
+```
+
+The loser gets `UPDATE 0`, reloads and tries again. Nothing is locked between the read and the write, so it suits long gaps, like a user editing a form for five minutes. Many ORMs have it built in as optimistic locking.
+
+**4. Repeatable Read or Serializable, plus a retry.** The database finds the conflicts for you, including ones you didn't think of, like the last seat. Your code must run the whole transaction again on error 40001. When everyone fights over one row, retries pile up: 855 for 100 withdrawals.
+
+**5. Put the rule in the database.** A `CHECK`, a `UNIQUE` constraint on (show, seat number), or a counter updated like fix 1 (`seats_left = seats_left - 1 WHERE seats_left > 0`). Constraints are checked on every write, at every isolation level.
+
+## What breaks
+
+| What you see | What's really happening | Fix |
+| --- | --- | --- |
+| Balances, stock counts or counters drift under load, with no errors | Read-then-write in app code: concurrent requests overwrite each other | `SET x = x - n` in the UPDATE, `SELECT … FOR UPDATE`, or a version column |
+| `could not serialize access due to concurrent update` | Repeatable Read or Serializable found a row changed after the snapshot | Retry the whole transaction (error code 40001) |
+| `could not serialize access due to read/write dependencies among transactions` | Serializable found transactions whose result couldn't happen one at a time | Retry the whole transaction; keep transactions short |
+| `current transaction is aborted, commands ignored until end of transaction block` | An earlier statement in the transaction failed, maybe one whose error was caught | `ROLLBACK`; use `ON CONFLICT` or a `SAVEPOINT` instead of catching errors mid-transaction |
+| COMMIT "succeeded" but nothing was saved | The transaction had already failed; the server answered `ROLLBACK` | Don't swallow errors inside a transaction; check the result's command |
+| A transfer lost money, and nothing failed | Separate statements outside a transaction; one matched 0 rows | One transaction; check the row count of every UPDATE |
+| Requests hang on an UPDATE while the CPU is idle | Waiting for a row lock, often held by a transaction that's idle | The next post: finding who's blocking whom |
+| More bookings than seats | Check-then-insert by two transactions at once (write skew) | Serializable with retries, an atomic counter, or a constraint |
+
+## Field notes: finding a race before your customers do
+
+<Steps>
+<Step title="Look for read-then-write in the code">
+A SELECT of a value, arithmetic in code, then an UPDATE that writes the result. ORMs hide the same pattern as "load the object, change a field, save". Anything that holds money, stock or counts deserves a look.
+</Step>
+<Step title="Test with requests at the same time">
+One request at a time always passes. Fire a hundred at once with `Promise.all` through a pool, as we did, and compare the final number with what it should be. Ours failed in under a second.
+</Step>
+<Step title="Watch the waits">
+`SELECT pid, state, wait_event_type, wait_event, pg_blocking_pids(pid) FROM pg_stat_activity WHERE wait_event_type = 'Lock';` shows who waits for whom. The next post goes deeper.
+</Step>
+<Step title="Know which isolation level you're running">
+`SHOW transaction_isolation;` inside the app's own transaction. Frameworks and ORMs can change it per transaction.
+</Step>
+<Step title="Write the retry once">
+A helper that runs the whole transaction again on error code 40001 (and 40P01, a deadlock, in the next post), a few times, with a short random pause. Never retry only the failed statement: the transaction is already gone.
+</Step>
+<Step title="Check the row count">
+Every UPDATE that must change exactly one row should check that it did. `UPDATE 0` is not an error.
+</Step>
+</Steps>
+
+## What developers often get wrong
+
+**"Wrap it in a transaction and it's safe from other requests."** A transaction makes your changes all-or-nothing. Two transactions can still read the same value at the same time.
+
+**"Postgres locks a row when I read it."** A plain SELECT takes no row lock. `FOR UPDATE` does.
+
+**"A row lock prevents lost updates."** Only if the new value is worked out after the lock. Ours waited 1.5 seconds and still wrote the stale number.
+
+**"Read Uncommitted lets me see uncommitted data."** Not in Postgres. It behaves like Read Committed.
+
+**"Serializable runs transactions one at a time."** It runs them at the same time and cancels one when the result couldn't have happened one at a time. Your code has to retry.
+
+**"An UPDATE changes the row in place."** It writes a new version. The old one stays until VACUUM.
+
+**"If COMMIT didn't throw, it committed."** After an error, COMMIT answered ROLLBACK, and our driver didn't throw.
+
+## Summary
+
+<FiveQuestions
+  problem="Letting many requests read and change the same data at the same time, without one request's change silently wiping out another's."
+  sees="Under load: balances, stock and counters that drift with no errors, more bookings than seats, requests that hang on an UPDATE, and errors like 'could not serialize access' or 'current transaction is aborted'."
+  underneath="A transaction makes its changes all-or-nothing. Postgres keeps old row versions (MVCC), so readers never wait, while writers queue on a row lock and, under Read Committed, re-read the newest row after the wait. The isolation level decides what each transaction sees: a fresh view per statement, one snapshot per transaction, or one snapshot plus checks that the result could have happened one at a time."
+  breaks="Read-then-write in app code loses updates, even inside transactions and even with row locks; separate statements lose money when one matches no row; caught errors turn COMMIT into ROLLBACK; write skew oversells under Read Committed and Repeatable Read; Serializable needs retries."
+  misconception="That a transaction protects against other requests, that reads lock rows, that a row lock prevents lost updates, that Read Uncommitted shows uncommitted data, that Serializable means one at a time, and that COMMIT always commits."
+/>
+
+## Test yourself
+
+<Quiz
+  questions={[
+    {
+      q: "100 withdrawals of 10 from 1,000, each reading the balance and writing balance − 10 from app code. All were told OK. What was the final balance?",
+      options: ["0", "880: only 12 of them counted", "−1,000", "An error stopped most of them"],
+      answer: 1,
+      why: "Requests that read the same balance wrote the same result, so their withdrawals collapsed into one. A second run ended at 860.",
+    },
+    {
+      q: "A transfer's second UPDATE pointed at an account that doesn't exist. What did Postgres report?",
+      options: ["ERROR: account not found", "UPDATE 0, which is not an error", "A foreign key violation", "It rolled back the first UPDATE automatically"],
+      answer: 1,
+      why: "Outside a transaction the first UPDATE was already committed: 300 vanished. Check the row count of every UPDATE.",
+    },
+    {
+      q: "A statement failed inside a transaction, the app caught the error and sent COMMIT. What happened?",
+      options: ["The successful statements were committed", "Postgres answered ROLLBACK and nothing was saved; node-postgres didn't throw", "COMMIT raised a new error", "Postgres committed everything, including the failed statement"],
+      answer: 1,
+      why: "After an error, commands are ignored until the transaction ends, and COMMIT turns into ROLLBACK.",
+    },
+    {
+      q: "A has updated a row and not committed. B reads the same row. What does B get?",
+      options: ["It waits until A commits", "The old version, immediately", "A's new value", "An error"],
+      answer: 1,
+      why: "The page held both versions. B read the old one without waiting: readers never block on writers.",
+    },
+    {
+      q: "B runs UPDATE … SET balance = balance − 200 while A's balance − 100 is uncommitted on a balance of 1,000. A commits. What's the final balance?",
+      options: ["800", "700", "900", "B fails with an error"],
+      answer: 1,
+      why: "B waited 2,054 ms, then applied − 200 to the newest version, 900. Under Read Committed the waiting UPDATE re-reads the row.",
+    },
+    {
+      q: "At Repeatable Read, B tries to update a row that A changed and committed after B's snapshot. What happens?",
+      options: ["B overwrites A's change", "ERROR: could not serialize access due to concurrent update; B must retry", "B waits forever", "B's update is silently skipped"],
+      answer: 1,
+      why: "Repeatable Read refuses to change rows that changed after its snapshot. A retry gets a fresh snapshot.",
+    },
+    {
+      q: "99 of 100 seats booked; two transactions each count 99 and insert a booking. Which isolation levels prevented the 101st booking?",
+      options: ["All three", "Repeatable Read and Serializable", "Only Serializable, by refusing one COMMIT", "None of them"],
+      answer: 2,
+      why: "They inserted different rows, so nothing conflicted at the row level. Only Serializable tracks what was read.",
+    },
+    {
+      q: "Can a Postgres transaction at READ UNCOMMITTED see another transaction's uncommitted changes?",
+      options: ["Yes, that's what the level is for", "No: it behaves like Read Committed", "Only for UPDATEs", "Only within the same connection"],
+      answer: 1,
+      why: "Our Read Uncommitted transaction saw 700, not the uncommitted 600.",
+    },
+  ]}
+/>
+
+## Interview questions you should be able to answer
+
+<Interview>
+<Question q="What is a lost update, and how do you prevent it?">
+Two transactions read the same value, each computes a new value from it outside the database, and each writes its result; the second write silently replaces the first. It happens even inside transactions at the default Read Committed level. Prevent it by letting the database do the computation in a single statement (SET balance = balance - x with the condition in the WHERE clause), by locking the row when reading it (SELECT … FOR UPDATE), by optimistic locking with a version column, or by running at Repeatable Read or Serializable and retrying on serialization failures.
+</Question>
+<Question q="What isolation levels does Postgres offer, and what does each prevent?">
+Read Committed, the default, gives each statement a fresh snapshot of committed data: no dirty reads, but values can change between statements, and lost updates and write skew are possible. Repeatable Read gives the whole transaction one snapshot taken at its first query and refuses to update rows changed by others since then, which prevents lost updates. Serializable adds tracking of read/write dependencies and aborts transactions whose combined result couldn't occur in any serial order, which prevents write skew. Read Uncommitted is accepted but behaves like Read Committed.
+</Question>
+<Question q="What does SELECT … FOR UPDATE do, and when would you use it instead of optimistic locking?">
+It takes a row lock on the rows it reads, so other transactions trying to lock or modify them wait until this one ends. Use it when the decision needs the current value and conflicts are frequent, and when the transaction is short. Optimistic locking with a version column holds no lock between read and write, so it suits rare conflicts and long gaps, such as a user editing a form, at the cost of retries when a conflict does happen.
+</Question>
+<Question q="How does MVCC let readers and writers avoid blocking each other, and what does it cost?">
+An UPDATE writes a new version of the row and marks the old version with the updating transaction's ID, instead of overwriting it. Each query sees the versions that were committed according to its snapshot, so readers never wait for writers and writers never wait for readers; only writers of the same row wait for each other. The cost is that old versions accumulate as dead rows until VACUUM removes them, so heavily updated tables bloat if vacuum can't keep up.
+</Question>
+<Question q="What is write skew, and why don't row locks prevent it?">
+Two transactions each read an overlapping set of data, each checks a rule against it, and each writes a different row based on that check; individually fine, together they break the rule, like two bookings for the last seat. Row locks only conflict when transactions touch the same row, and here they don't. Serializable isolation detects it by tracking read/write dependencies; alternatives are locking a shared row explicitly, an atomic counter, or a constraint that encodes the rule.
+</Question>
+<Question q="Your service gets errors with SQLSTATE 40001. What do they mean, and how should the code handle them?">
+40001 is a serialization failure: at Repeatable Read or Serializable, Postgres aborted the transaction because running it would have violated the isolation guarantee, for example a concurrent update to a row in the snapshot. The transaction is gone; the correct handling is to retry the entire transaction from the beginning, reading data again, a bounded number of times with a short randomized delay. Frequent 40001s point to contention on hot rows, which may be better handled with atomic updates or queuing.
+</Question>
+</Interview>
+
+## What's next
+
+B waited two seconds for A in this post. Tomorrow, a whole application waits: **Your Query Is Stuck. Who Is It Waiting For?** Row locks, table locks and the queue in front of them, how one forgotten transaction or one `ALTER TABLE` can freeze every query, and why Postgres sometimes kills one of two transactions on purpose.
+
+### Sources and further reading
+
+- PostgreSQL docs: [Transactions](https://www.postgresql.org/docs/current/tutorial-transactions.html), the tutorial chapter
+- PostgreSQL docs: [Transaction Isolation](https://www.postgresql.org/docs/current/transaction-iso.html), including how Read Committed re-checks the updated row and why Read Uncommitted behaves like Read Committed
+- PostgreSQL docs: [Introduction to MVCC](https://www.postgresql.org/docs/current/mvcc-intro.html) and [Explicit Locking](https://www.postgresql.org/docs/current/explicit-locking.html)
+- PostgreSQL docs: [the locking clause of SELECT](https://www.postgresql.org/docs/current/sql-select.html), for `FOR UPDATE`
+- PostgreSQL docs: [error codes](https://www.postgresql.org/docs/current/errcodes-appendix.html): 40001 `serialization_failure`, 25P02 `in_failed_sql_transaction`
+- PostgreSQL docs: [pageinspect](https://www.postgresql.org/docs/current/pageinspect.html), which showed both versions of the row
+- node-postgres: [Transactions](https://node-postgres.com/features/transactions)
+- Martin Kleppmann: [Hermitage](https://github.com/ept/hermitage), tests that show what each database's isolation levels really allow
