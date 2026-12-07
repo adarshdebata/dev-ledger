@@ -571,6 +571,23 @@ const MOTIFS: Record<Motif, React.ReactNode> = {
       ))}
     </>
   ),
+  // Two requests reaching for the same row of a table, and the lock that makes one of them wait.
+  row: (
+    <>
+      <rect x="52" y="24" width="56" height="58" rx="5" strokeWidth="1.5" className="fill-card stroke-line-strong" />
+      {[34, 47, 60, 72].map((y, i) => (
+        <rect key={y} x="59" y={y} width={i === 3 ? 30 : 42} height="6" rx="2" className={i === 1 ? "thumb-pulse fill-accent-soft" : "fill-line-strong"} />
+      ))}
+      <rect x="8" y="40" width="30" height="20" rx="4" strokeWidth="1.5" className="fill-card stroke-teal-soft" />
+      <rect x="14" y="48.25" width="18" height="3.5" rx="1.75" className="fill-teal-soft" />
+      <path d="M40 50 H54" strokeWidth="1.6" strokeDasharray="3 3" className="thumb-flow stroke-teal-soft" />
+      <rect x="122" y="40" width="30" height="20" rx="4" strokeWidth="1.5" className="fill-card stroke-warn" />
+      <rect x="128" y="48.25" width="18" height="3.5" rx="1.75" className="fill-warn" />
+      <path d="M120 50 H106" strokeWidth="1.6" strokeDasharray="3 3" className="thumb-flow stroke-warn" />
+      <path d="M76 12 V9 a4 4 0 0 1 8 0 V12" strokeWidth="1.6" fill="none" className="stroke-accent-soft" />
+      <rect x="73" y="12" width="14" height="8" rx="2" className="fill-accent-soft" />
+    </>
+  ),
   // A project, its packages, and the one shared store they all link into.
   deps: (
     <>
