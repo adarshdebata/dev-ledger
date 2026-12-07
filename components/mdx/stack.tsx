@@ -1,7 +1,7 @@
 import { inline } from "./inline";
 import { StackPlayer } from "./lazy";
 import { BUILD, DATA, DIET, ISOLATION, type StackData } from "./stack-data";
-import { INDEX, WAL } from "./stack-db";
+import { INDEX, POOL, WAL } from "./stack-db";
 
 /**
  * Stack scenarios. Laptops and tablets get the step-by-step player, wide on big screens;
@@ -69,3 +69,4 @@ export const ImageStack = () => <StackFigure data={DIET} />;
 export const DataStack = () => <StackFigure data={DATA} />;
 export const IndexStack = () => <StackFigure data={INDEX} />;
 export const WalStack = () => <StackFigure data={WAL} />;
+export const PoolStack = () => <StackFigure data={POOL} />;
