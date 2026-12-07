@@ -490,6 +490,32 @@ const MOTIFS: Record<Motif, React.ReactNode> = {
       <path d="M134 62 l6 5 -6 5" strokeWidth="1.6" fill="none" strokeLinecap="round" strokeLinejoin="round" className="stroke-line-strong" />
     </>
   ),
+  // A query goes in, every page of the table gets read, and only two of them hold rows that come back.
+  query: (
+    <>
+      <rect x="8" y="30" width="38" height="40" rx="5" strokeWidth="1.5" className="fill-card stroke-line-strong" />
+      {[38, 46, 54, 62].map((y, i) => (
+        <rect key={y} x="14" y={y} width={[22, 16, 24, 12][i]} height="3" rx="1.5" className={i === 0 ? "fill-accent-soft" : "fill-line-strong"} />
+      ))}
+      <path d="M48 50 H56" strokeWidth="1.6" strokeDasharray="3 3" className="thumb-flow stroke-accent-soft" />
+      {Array.from({ length: 12 }, (_, i) => (
+        <rect
+          key={i}
+          x={60 + (i % 4) * 15}
+          y={24 + Math.floor(i / 4) * 18}
+          width="11"
+          height="14"
+          rx="2"
+          strokeWidth="1.4"
+          className={`fill-card ${i === 2 || i === 9 ? "thumb-pulse stroke-teal-soft" : "stroke-line-strong"}`}
+        />
+      ))}
+      <path d="M120 50 H128" strokeWidth="1.6" strokeDasharray="3 3" className="thumb-flow stroke-teal-soft" />
+      {[44, 53].map((y, i) => (
+        <rect key={y} x="131" y={y} width="20" height="5" rx="2.5" className="thumb-grow fill-teal-soft" style={{ animationDelay: `${i * 0.2}s` }} />
+      ))}
+    </>
+  ),
   // A project, its packages, and the one shared store they all link into.
   deps: (
     <>
