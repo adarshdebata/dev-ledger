@@ -4,7 +4,7 @@ import { Callout, CodeBlock, Compare, DevTools, FiveQuestions, H2, H3, SmartLink
 import { CodeTabs, Predict } from "./client-bits";
 import { BindMap } from "./bind";
 import { DnsLookup } from "./dns";
-import { BalancerFlow, ComposeFlow, DnsFlow, EdgeFlow, ProxyFlow, QueryFlow, RunFlow, SameRowFlow } from "./flow";
+import { BalancerFlow, ComposeFlow, DnsFlow, EdgeFlow, LocksFlow, ProxyFlow, QueryFlow, RunFlow, SameRowFlow } from "./flow";
 import { HandshakeTimeline } from "./handshake";
 import { HeaderTrip } from "./header-trip";
 import { InstallPipeline } from "./install";
@@ -78,6 +78,7 @@ export function mdxComponents(slug: string, section: "posts" | "case-studies" = 
     ComposeFlow,
     QueryFlow,
     SameRowFlow,
+    LocksFlow,
     TimingTab,
     IdMachine,
     BitLayout,
