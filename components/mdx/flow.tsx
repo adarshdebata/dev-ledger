@@ -1,16 +1,18 @@
 import { BALANCER, EDGE, PROXY, type FlowData } from "./flow-data";
 import { COMPOSE_START, CONTAINER_DNS, DOCKER_RUN } from "./flow-docker";
 import { LOCKS, QUERY, REPLICA, SAME_ROW } from "./flow-db";
+import { AUDIT } from "./flow-audit";
 import { inline } from "./inline";
 import { FlowPlayer } from "./lazy";
 
 /**
  * Request-flow scenarios. Laptops and tablets get the step-by-step player, wide on big screens;
  * phones and readers who prefer reduced motion get every scenario as numbered steps.
+ * `center` is for pages without a table of contents (case studies).
  */
-function FlowFigure({ data }: { data: FlowData }) {
+function FlowFigure({ data, center = false }: { data: FlowData; center?: boolean }) {
   return (
-    <figure className="not-prose my-10 md:motion-safe:breakout" data-wide>
+    <figure className={`not-prose my-10 ${center ? "md:motion-safe:breakout-center" : "md:motion-safe:breakout"}`} data-wide>
       <div className="max-md:hidden motion-reduce:hidden">
         <FlowPlayer data={data} />
       </div>
@@ -78,3 +80,4 @@ export const QueryFlow = () => <FlowFigure data={QUERY} />;
 export const SameRowFlow = () => <FlowFigure data={SAME_ROW} />;
 export const LocksFlow = () => <FlowFigure data={LOCKS} />;
 export const ReplicaFlow = () => <FlowFigure data={REPLICA} />;
+export const AuditFlow = () => <FlowFigure data={AUDIT} center />;
