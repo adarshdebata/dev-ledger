@@ -235,6 +235,7 @@ export const weeks: Week[] = [
       {
         day: 7,
         title: "You Just Saved It. Why Does the Page Still Show the Old Data?",
+        slug: "replica-shows-old-data",
         about:
           "Why databases come in pairs, how a replica copies the primary by replaying its write-ahead log, and why reading from it right after a write can show you the past.",
       },
