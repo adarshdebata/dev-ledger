@@ -18,6 +18,7 @@ import {
   MemoryStick,
   Network,
   Package,
+  ScanSearch,
   ScrollText,
   Server,
   Split,
@@ -49,6 +50,7 @@ const ICONS: Record<ActorIcon, LucideIcon> = {
   lock: Lock,
   pool: Layers,
   replica: DatabaseBackup,
+  scanner: ScanSearch,
 };
 const EASE = [0.22, 1, 0.36, 1] as const;
 
@@ -248,7 +250,7 @@ export default function FlowPlayer({ data }: { data: FlowData }) {
                 className={`break-words ${
                   line.includes("[error]") || /\b(ERROR|FATAL|PANIC):/.test(line)
                     ? "text-bad"
-                    : line.includes("[warn]") || line.includes("WARNING:")
+                    : line.includes("[warn]") || line.includes("WARNING:") || line.startsWith("npm warn ")
                       ? "text-warn"
                       : line.startsWith("#")
                         ? "text-subtle"
