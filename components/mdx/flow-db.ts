@@ -436,3 +436,198 @@ export const SAME_ROW: FlowData = {
     },
   ],
 };
+
+/* ------------------------------------------------------------------ waiting for locks */
+
+export const LOCKS: FlowData = {
+  title: "Who is waiting for whom",
+  sub: "PostgreSQL 18.7 · deadlock_timeout = 1s · node-postgres, one connection per session",
+  logTitle: "pg_stat_activity, pg_locks and the errors",
+  actors: [
+    { id: "a", label: "First session", sub: "got there first", icon: "server" },
+    { id: "db", label: "Postgres", sub: "locks and their queues", icon: "lock" },
+    { id: "b", label: "Second session", sub: "waits for the first", icon: "server" },
+    { id: "c", label: "Everyone else", sub: "waits in line", icon: "server" },
+  ],
+  scenarios: [
+    {
+      id: "forgotten",
+      label: "A forgotten transaction",
+      intro:
+        "The first session updates account 1 and then does nothing: its code is waiting on something else, or forgot to commit on an error path. Two more requests want to update the same row.",
+      steps: [
+        {
+          title: "The first session updates a row, then goes quiet",
+          caption:
+            "Its UPDATE finished in 8 ms, but its transaction is still open, so it still holds the row. `pg_stat_activity` calls this state *idle in transaction*.",
+          msgs: [{ from: "a", to: "db", label: "BEGIN · UPDATE … WHERE id = 1" }],
+          badges: { a: { text: "idle in transaction", tone: "warn" }, db: { text: "row 1 held by pid 314", tone: "warn" } },
+          log: ["A: BEGIN", "A: UPDATE accounts SET balance = balance - 10 WHERE id = 1   [UPDATE 1] 7.9 ms"],
+        },
+        {
+          title: "The second session waits for the first",
+          caption:
+            "Its UPDATE needs the same row, so it waits for the first session's whole transaction to end: a lock on the transaction ID. `pg_blocking_pids` names the first session.",
+          msgs: [{ from: "b", to: "db", label: "UPDATE … WHERE id = 1", tone: "warn" }],
+          badges: { a: { text: "idle in transaction", tone: "warn" }, db: { text: "row 1 held by pid 314", tone: "warn" }, b: { text: "Lock: transactionid", tone: "warn" } },
+          log: ["who: pid 314  A  idle in transaction  Client: ClientRead   blocked_by {}", "who: pid 315  B  active  Lock: transactionid   blocked_by {314}"],
+        },
+        {
+          title: "Everyone else waits behind the second",
+          caption:
+            "A third UPDATE of the same row queues behind the second one, so `pg_blocking_pids` names the *second* session, not the one that's really responsible. Follow the chain until you reach a session that isn't waiting for anything.",
+          msgs: [{ from: "c", to: "db", label: "UPDATE … WHERE id = 1", tone: "warn" }],
+          badges: {
+            a: { text: "idle in transaction", tone: "warn" },
+            db: { text: "queue: 315, then 316", tone: "warn" },
+            b: { text: "Lock: transactionid", tone: "warn" },
+            c: { text: "Lock: tuple · blocked by 315", tone: "warn" },
+          },
+          log: ["who: pid 316  C  active  Lock: tuple   blocked_by {315}", "LOG:  process 315 still waiting for ShareLock on transaction 288354 after 1000.131 ms", "DETAIL:  Process holding the lock: 314. Wait queue: 315."],
+        },
+        {
+          title: "End the root, and the line moves",
+          caption:
+            "`pg_terminate_backend(314)` closes the first session's connection and rolls its transaction back. The two waiting UPDATEs go through at once. The first session's app finds out on its next query: its connection is gone.",
+          msgs: [
+            { from: "db", to: "a", label: "FATAL: terminated", tone: "bad" },
+            { from: "db", to: "b", label: "UPDATE 1" },
+            { from: "db", to: "c", label: "UPDATE 1" },
+          ],
+          badges: { a: { text: "disconnected", tone: "bad" }, db: { text: "row 1 free" }, b: { text: "done after 2.07 s", tone: "ok" }, c: { text: "done after 1.77 s", tone: "ok" } },
+          log: [
+            "admin: SELECT pg_terminate_backend(314)  → true",
+            "A! FATAL:  terminating connection due to administrator command",
+            "B: UPDATE accounts SET balance = balance - 20 WHERE id = 1   [UPDATE 1] 2073.3 ms",
+            "C: UPDATE accounts SET balance = balance - 30 WHERE id = 1   [UPDATE 1] 1765.4 ms",
+          ],
+          result: { ok: true, text: "the root was idle; the waiters were fine" },
+        },
+      ],
+    },
+    {
+      id: "alter",
+      label: "ALTER TABLE in the queue",
+      intro:
+        "The first session is a report: it counted the orders and left its transaction open. The second is a deploy's migration, adding a column. Everyone else is the app, looking up one order by its primary key.",
+      steps: [
+        {
+          title: "A report holds a light lock on the table",
+          caption: "Every query locks the tables it reads, in the lightest mode, AccessShareLock, until its transaction ends. It blocks almost nothing.",
+          msgs: [{ from: "a", to: "db", label: "BEGIN · SELECT count(*) FROM orders" }],
+          badges: { a: { text: "report · idle in transaction" }, db: { text: "orders: AccessShareLock (report)" } },
+          log: ["report: BEGIN", "report: SELECT count(*) FROM orders  → 1000000"],
+        },
+        {
+          title: "The migration needs the whole table",
+          caption:
+            "`ALTER TABLE … ADD COLUMN` takes AccessExclusiveLock, the one mode that conflicts with everything, even a plain read. So it waits for the report to finish.",
+          msgs: [{ from: "b", to: "db", label: "ALTER TABLE orders ADD COLUMN note text", tone: "warn" }],
+          badges: { a: { text: "report · idle in transaction" }, db: { text: "AccessExclusiveLock wanted", tone: "warn" }, b: { text: "waiting for the report", tone: "warn" } },
+          log: ["who: pid 319  report     idle in transaction   blocked_by {}", "who: pid 320  migration  active  Lock: relation   blocked_by {319}"],
+        },
+        {
+          title: "Every new query lines up behind the migration",
+          caption:
+            "The app's lookups don't conflict with the report at all, only with the ALTER waiting ahead of them. Postgres doesn't let them jump the queue. Five one-row lookups are now waiting for a report.",
+          msgs: [{ from: "c", to: "db", label: "5 × SELECT … WHERE id = 42", tone: "bad" }],
+          badges: {
+            a: { text: "report · idle in transaction" },
+            db: { text: "queue: ALTER, then 5 SELECTs", tone: "bad" },
+            b: { text: "waiting for the report", tone: "warn" },
+            c: { text: "5 waiting · blocked by 320", tone: "bad" },
+          },
+          log: [
+            "locks: report     AccessShareLock      granted",
+            "locks: app1–app5  AccessShareLock      waiting",
+            "locks: migration  AccessExclusiveLock  waiting",
+            "who: pid 321  app1  active  Lock: relation   blocked_by {320}",
+          ],
+        },
+        {
+          title: "The report ends; everything runs at once",
+          caption:
+            "The ALTER itself takes milliseconds. It spent 3 seconds getting its lock, and each primary-key lookup waited 2.57 seconds for it. At hundreds of requests a second, every one of them would have joined that line.",
+          msgs: [
+            { from: "a", to: "db", label: "COMMIT" },
+            { from: "db", to: "b", label: "ALTER TABLE" },
+            { from: "db", to: "c", label: "5 rows" },
+          ],
+          badges: { a: { text: "done" }, db: { text: "orders: free" }, b: { text: "3,072 ms, nearly all waiting", tone: "warn" }, c: { text: "2.57 s each", tone: "bad" } },
+          log: ["report: COMMIT", "migration: ALTER TABLE orders ADD COLUMN note text   [ALTER] 3072.4 ms", "app1: SELECT id, amount FROM orders WHERE id = 42   [SELECT 1] 2570.7 ms"],
+          result: { ok: false, text: "one-row lookups: 2.57 s each" },
+        },
+        {
+          title: "The same migration with lock_timeout = '1s'",
+          caption:
+            "Now the ALTER gives up after one second instead of waiting as long as the report runs, and the lookups behind it go through. The migration fails, and is simply run again later. The app barely notices.",
+          msgs: [
+            { from: "db", to: "b", label: "ERROR: lock timeout", tone: "bad" },
+            { from: "db", to: "c", label: "5 rows" },
+          ],
+          badges: { a: { text: "report · idle in transaction" }, db: { text: "AccessShareLock (report)" }, b: { text: "failed: retry later", tone: "warn" }, c: { text: "0.7 s each", tone: "ok" } },
+          log: ["migration: SET lock_timeout = '1s'", "migration! ERROR:  canceling statement due to lock timeout   (SQLSTATE 55P03) after 1004.3 ms", "app1: SELECT id, amount FROM orders WHERE id = 42   [SELECT 1] 704.2 ms"],
+          result: { ok: true, text: "the migration fails fast; the app keeps going" },
+        },
+      ],
+    },
+    {
+      id: "deadlock",
+      label: "Deadlock",
+      intro:
+        "Two transfers at once: the first moves 100 from account 1 to account 2, the second moves 50 from account 2 to account 1. Each updates its source account first.",
+      steps: [
+        {
+          title: "Each locks its first row",
+          caption: "Both UPDATEs succeed: the first session holds account 1, the second holds account 2.",
+          msgs: [
+            { from: "a", to: "db", label: "UPDATE … WHERE id = 1" },
+            { from: "b", to: "db", label: "UPDATE … WHERE id = 2" },
+          ],
+          badges: { a: { text: "holds account 1" }, db: { text: "1 → first · 2 → second" }, b: { text: "holds account 2" } },
+          log: ["A: UPDATE accounts SET balance = balance - 100 WHERE id = 1   [UPDATE 1]", "B: UPDATE accounts SET balance = balance - 50 WHERE id = 2   [UPDATE 1]"],
+        },
+        {
+          title: "Each wants the other's row",
+          caption: "The first waits for account 2, held by the second. The second waits for account 1, held by the first. Neither can ever move: a deadlock.",
+          msgs: [
+            { from: "a", to: "db", label: "UPDATE … WHERE id = 2", tone: "warn" },
+            { from: "b", to: "db", label: "UPDATE … WHERE id = 1", tone: "warn" },
+          ],
+          badges: { a: { text: "waits for second", tone: "warn" }, db: { text: "a cycle", tone: "bad" }, b: { text: "waits for first", tone: "warn" } },
+          log: ["A: UPDATE accounts SET balance = balance + 100 WHERE id = 2   … waiting", "B: UPDATE accounts SET balance = balance + 50 WHERE id = 1   … waiting"],
+        },
+        {
+          title: "After one second, Postgres breaks the cycle",
+          caption:
+            "Checking for cycles is expensive, so a waiting session only looks after `deadlock_timeout`, one second. It finds the cycle and cancels one transaction. The other gets its row and finishes.",
+          msgs: [
+            { from: "db", to: "a", label: "ERROR: deadlock detected", tone: "bad" },
+            { from: "db", to: "b", label: "UPDATE 1" },
+          ],
+          badges: { a: { text: "rolled back: retry", tone: "bad" }, db: { text: "cycle broken" }, b: { text: "done", tone: "ok" } },
+          log: [
+            "A! ERROR:  deadlock detected   (SQLSTATE 40P01) after 1003.6 ms",
+            "A! DETAIL:  Process 330 waits for ShareLock on transaction 288366; blocked by process 331.",
+            "            Process 331 waits for ShareLock on transaction 288365; blocked by process 330.",
+            "B: UPDATE accounts SET balance = balance + 50 WHERE id = 1   [UPDATE 1] 799.6 ms",
+            "A: COMMIT   [ROLLBACK]",
+          ],
+          result: { ok: false, text: "one transfer cancelled: the app must retry it" },
+        },
+        {
+          title: "The fix: always lock in the same order",
+          caption:
+            "Both transfers first lock both accounts with `SELECT … ORDER BY id FOR UPDATE`. Whoever comes second waits at the first row instead of grabbing the other one. No cycle can form.",
+          msgs: [
+            { from: "a", to: "db", label: "FOR UPDATE: 1, then 2 · transfer · COMMIT" },
+            { from: "b", to: "db", label: "FOR UPDATE: 1, then 2 (waits)" },
+          ],
+          badges: { a: { text: "done", tone: "ok" }, db: { text: "950 · 550", tone: "ok" }, b: { text: "waited 0.5 s, done", tone: "ok" } },
+          log: ["A: SELECT id FROM accounts WHERE id IN (1, 2) ORDER BY id FOR UPDATE", "B: SELECT id FROM accounts WHERE id IN (1, 2) ORDER BY id FOR UPDATE   … 515.5 ms", "after: account 1 = 950.00, account 2 = 550.00"],
+          result: { ok: true, text: "both transfers applied, no deadlock" },
+        },
+      ],
+    },
+  ],
+};
