@@ -200,3 +200,239 @@ export const QUERY: FlowData = {
     },
   ],
 };
+
+/* ------------------------------------------------------------------ two requests, one row */
+
+const A_SEL = "A: SELECT balance FROM accounts WHERE id = 1  → 1000.00";
+const B_SEL = "B: SELECT balance FROM accounts WHERE id = 1  → 1000.00";
+
+export const SAME_ROW: FlowData = {
+  title: "Two withdrawals from one account",
+  sub: "PostgreSQL 18.7 · accounts: id 1, balance 1000.00 · node-postgres 8.23, two connections",
+  logTitle: "What each connection got back",
+  actors: [
+    { id: "a", label: "Request A", sub: "withdraw 100", icon: "server" },
+    { id: "db", label: "Postgres", sub: "accounts, row id 1", icon: "database" },
+    { id: "b", label: "Request B", sub: "withdraw 200", icon: "server" },
+  ],
+  scenarios: [
+    {
+      id: "rmw",
+      label: "Read, then write",
+      intro:
+        "A takes 100 and B takes 200 from an account holding 1,000. Each reads the balance, works out the new one in app code, and writes it back. Both run inside BEGIN … COMMIT, at Postgres's default isolation level. The right answer is 700.",
+      steps: [
+        {
+          title: "A reads the balance",
+          caption: "A plain SELECT. It takes no lock and waits for nothing.",
+          msgs: [
+            { from: "a", to: "db", label: "SELECT balance" },
+            { from: "db", to: "a", label: "1000.00" },
+          ],
+          badges: { a: { text: "has 1000 in memory" }, db: { text: "balance 1000" } },
+          log: ["A: BEGIN", A_SEL],
+        },
+        {
+          title: "B reads it too",
+          caption: "Same row, same answer. Both requests now hold the same number, and neither knows the other exists.",
+          msgs: [
+            { from: "b", to: "db", label: "SELECT balance" },
+            { from: "db", to: "b", label: "1000.00" },
+          ],
+          badges: { a: { text: "has 1000 in memory" }, db: { text: "balance 1000" }, b: { text: "has 1000 in memory" } },
+          log: ["B: BEGIN", B_SEL],
+        },
+        {
+          title: "A writes 900, and commits",
+          caption: "1,000 − 100 = 900, worked out in A's code and sent as a plain value.",
+          msgs: [{ from: "a", to: "db", label: "SET balance = 900 · COMMIT" }],
+          badges: { a: { text: "done", tone: "ok" }, db: { text: "balance 900" }, b: { text: "has 1000 in memory", tone: "warn" } },
+          log: ["A: UPDATE accounts SET balance = $1 WHERE id = 1   -- $1 = 900   [UPDATE 1]", "A: COMMIT"],
+        },
+        {
+          title: "B writes 800, and commits",
+          caption:
+            "B's 800 came from the 1,000 it read before A's write. To Postgres it's just a number: there's nothing to check it against. A's withdrawal is gone, and both requests told their users it worked.",
+          msgs: [{ from: "b", to: "db", label: "SET balance = 800 · COMMIT", tone: "bad" }],
+          badges: { a: { text: "done", tone: "ok" }, db: { text: "balance 800", tone: "bad" }, b: { text: "done", tone: "ok" } },
+          log: ["B: UPDATE accounts SET balance = $1 WHERE id = 1   -- $1 = 800   [UPDATE 1]", "B: COMMIT", "after: SELECT balance FROM accounts WHERE id = 1  → 800.00"],
+          result: { ok: false, text: "800, not 700 · no error anywhere" },
+        },
+      ],
+    },
+    {
+      id: "atomic",
+      label: "balance = balance − x",
+      intro:
+        "The same two withdrawals, with the subtraction inside the UPDATE itself. This time A hasn't committed yet when B's UPDATE arrives.",
+      steps: [
+        {
+          title: "A updates the row, and holds it",
+          caption:
+            "A's UPDATE writes a new version of the row, 900, that only A can see until it commits. Until then, A's transaction holds the row: nobody else may change it.",
+          msgs: [{ from: "a", to: "db", label: "SET balance = balance − 100" }],
+          badges: { a: { text: "idle in transaction" }, db: { text: "900, not committed · held by A", tone: "warn" } },
+          log: ["A: BEGIN", "A: UPDATE accounts SET balance = balance - 100 WHERE id = 1   [UPDATE 1] 4.6 ms"],
+        },
+        {
+          title: "B's UPDATE has to wait",
+          caption:
+            "Two writers can't change one row at once. B waits for A's transaction to finish. `pg_stat_activity` shows it: B is waiting on a lock, and `pg_blocking_pids` names A's process.",
+          msgs: [{ from: "b", to: "db", label: "SET balance = balance − 200", tone: "warn" }],
+          badges: { a: { text: "idle in transaction" }, db: { text: "held by A", tone: "warn" }, b: { text: "waiting", tone: "warn" } },
+          log: [
+            "watch: pid 280  A  idle in transaction  Client: ClientRead",
+            "watch: pid 281  B  active  Lock: transactionid  blocked_by {280}",
+          ],
+        },
+        {
+          title: "A commits, and B carries on from 900",
+          caption:
+            "The moment A commits, B's UPDATE goes ahead, on the row's newest version: 900 − 200 = 700. B waited two seconds and got the right answer, because the arithmetic happened after the wait, inside Postgres.",
+          msgs: [
+            { from: "a", to: "db", label: "COMMIT" },
+            { from: "db", to: "b", label: "row is now 900" },
+          ],
+          badges: { a: { text: "done", tone: "ok" }, db: { text: "balance 700", tone: "ok" }, b: { text: "done", tone: "ok" } },
+          log: ["A: COMMIT", "B: UPDATE accounts SET balance = balance - 200 WHERE id = 1   [UPDATE 1] 2053.9 ms", "after: SELECT balance FROM accounts WHERE id = 1  → 700.00"],
+          result: { ok: true, text: "700 · B waited 2.05 s" },
+        },
+      ],
+    },
+    {
+      id: "for-update",
+      label: "SELECT … FOR UPDATE",
+      intro:
+        "Sometimes code really must read the balance and decide something before it writes. Then lock the row as you read it.",
+      steps: [
+        {
+          title: "A reads, and locks the row",
+          caption: "`FOR UPDATE` makes the SELECT take the same row lock an UPDATE would. A now owns the row until it commits or rolls back.",
+          msgs: [
+            { from: "a", to: "db", label: "SELECT balance … FOR UPDATE" },
+            { from: "db", to: "a", label: "1000.00" },
+          ],
+          badges: { a: { text: "has 1000" }, db: { text: "locked by A", tone: "warn" } },
+          log: ["A: BEGIN", "A: SELECT balance FROM accounts WHERE id = 1 FOR UPDATE  → 1000.00"],
+        },
+        {
+          title: "B's read has to wait",
+          caption: "B asks for the same lock, so even its SELECT waits. It can't read a number that's about to change.",
+          msgs: [{ from: "b", to: "db", label: "SELECT balance … FOR UPDATE", tone: "warn" }],
+          badges: { a: { text: "has 1000" }, db: { text: "locked by A", tone: "warn" }, b: { text: "waiting", tone: "warn" } },
+          log: ["B: BEGIN", "B: SELECT balance FROM accounts WHERE id = 1 FOR UPDATE   … waiting"],
+        },
+        {
+          title: "A writes 900 and commits; B gets 900",
+          caption: "When A commits, B's SELECT returns, with the balance as it is now.",
+          msgs: [
+            { from: "a", to: "db", label: "SET balance = 900 · COMMIT" },
+            { from: "db", to: "b", label: "900.00" },
+          ],
+          badges: { a: { text: "done", tone: "ok" }, db: { text: "balance 900 · locked by B" }, b: { text: "has 900" } },
+          log: ["A: UPDATE accounts SET balance = $1 WHERE id = 1   -- $1 = 900", "A: COMMIT", "B: SELECT balance FROM accounts WHERE id = 1 FOR UPDATE  → 900.00   1522.5 ms"],
+        },
+        {
+          title: "B writes 700",
+          caption: "B's code worked from the real balance, so its answer is right.",
+          msgs: [{ from: "b", to: "db", label: "SET balance = 700 · COMMIT" }],
+          badges: { a: { text: "done", tone: "ok" }, db: { text: "balance 700", tone: "ok" }, b: { text: "done", tone: "ok" } },
+          log: ["B: UPDATE accounts SET balance = $1 WHERE id = 1   -- $1 = 700", "B: COMMIT", "after: SELECT balance FROM accounts WHERE id = 1  → 700.00"],
+          result: { ok: true, text: "700 · B waited 1.5 s" },
+        },
+      ],
+    },
+    {
+      id: "repeatable",
+      label: "Repeatable Read",
+      intro:
+        "Both transactions start with `BEGIN ISOLATION LEVEL REPEATABLE READ`: each sees the database as it was at its first query, for the whole transaction.",
+      steps: [
+        {
+          title: "Both read 1,000",
+          caption: "Each transaction takes its snapshot at its first query. From now on, neither sees anything the other commits.",
+          msgs: [
+            { from: "a", to: "db", label: "SELECT balance" },
+            { from: "b", to: "db", label: "SELECT balance" },
+          ],
+          badges: { a: { text: "snapshot: 1000" }, db: { text: "balance 1000" }, b: { text: "snapshot: 1000" } },
+          log: [A_SEL, B_SEL],
+        },
+        {
+          title: "A subtracts 100, and commits",
+          caption: "A changes the row and commits. B's snapshot still says 1,000.",
+          msgs: [{ from: "a", to: "db", label: "SET balance = balance − 100 · COMMIT" }],
+          badges: { a: { text: "done", tone: "ok" }, db: { text: "balance 900" }, b: { text: "snapshot: 1000", tone: "warn" } },
+          log: ["A: UPDATE accounts SET balance = balance - 100 WHERE id = 1   [UPDATE 1]", "A: COMMIT"],
+        },
+        {
+          title: "B's UPDATE is refused",
+          caption:
+            "B tries to change a row that changed after its snapshot. Read Committed would quietly use the newer row; Repeatable Read refuses, because B's view of the data is out of date.",
+          msgs: [
+            { from: "b", to: "db", label: "SET balance = balance − 200" },
+            { from: "db", to: "b", label: "ERROR 40001", tone: "bad" },
+          ],
+          badges: { a: { text: "done", tone: "ok" }, db: { text: "balance 900" }, b: { text: "error", tone: "bad" } },
+          log: ["B: UPDATE accounts SET balance = balance - 200 WHERE id = 1", "B! ERROR:  could not serialize access due to concurrent update   (SQLSTATE 40001)", "B: ROLLBACK"],
+        },
+        {
+          title: "B starts over",
+          caption: "The error means: run the whole transaction again. The retry gets a fresh snapshot, sees 900 and writes 700. The retry is your code's job.",
+          msgs: [{ from: "b", to: "db", label: "retry: SELECT → 900 · UPDATE · COMMIT" }],
+          badges: { a: { text: "done", tone: "ok" }, db: { text: "balance 700", tone: "ok" }, b: { text: "done after 1 retry", tone: "ok" } },
+          log: ["B: BEGIN ISOLATION LEVEL REPEATABLE READ", "B: SELECT balance FROM accounts WHERE id = 1  → 900.00", "B: UPDATE accounts SET balance = balance - 200 WHERE id = 1   [UPDATE 1]", "B: COMMIT", "after: SELECT balance FROM accounts WHERE id = 1  → 700.00"],
+          result: { ok: true, text: "700 · one error, one retry" },
+        },
+      ],
+    },
+    {
+      id: "last-seat",
+      label: "The last seat",
+      intro:
+        "A show has 100 seats and 99 bookings. Two requests each count the bookings, see a free seat, and insert one. They insert different rows, so there's no row for a lock to protect.",
+      steps: [
+        {
+          title: "Both count 99",
+          caption: "Each request checks the rule in its own transaction: fewer than 100 booked, so book.",
+          msgs: [
+            { from: "a", to: "db", label: "SELECT count(*) → 99" },
+            { from: "b", to: "db", label: "SELECT count(*) → 99" },
+          ],
+          badges: { a: { text: "99 < 100: book" }, db: { text: "99 booked" }, b: { text: "99 < 100: book" } },
+          log: ['A: SELECT count(*) AS booked FROM bookings WHERE show_id = 1  → "99"', 'B: SELECT count(*) AS booked FROM bookings WHERE show_id = 1  → "99"'],
+        },
+        {
+          title: "Read Committed or Repeatable Read: both get the seat",
+          caption: "Two INSERTs of two new rows: nothing conflicts, nothing waits. Both commit. The rule each checked is broken by the two together.",
+          msgs: [
+            { from: "a", to: "db", label: "INSERT · COMMIT" },
+            { from: "b", to: "db", label: "INSERT · COMMIT", tone: "bad" },
+          ],
+          badges: { a: { text: "booked", tone: "ok" }, db: { text: "101 booked", tone: "bad" }, b: { text: "booked", tone: "ok" } },
+          log: ["A: INSERT INTO bookings (show_id, user_id) VALUES (1, 1001)   [INSERT 1]", "B: INSERT INTO bookings (show_id, user_id) VALUES (1, 1002)   [INSERT 1]", "A: COMMIT", "B: COMMIT", 'after: SELECT count(*) … → "101"   # the same with REPEATABLE READ'],
+          result: { ok: false, text: "101 bookings for 100 seats" },
+        },
+        {
+          title: "Serializable: the second COMMIT is refused",
+          caption:
+            "Serializable also tracks what each transaction read. A and B each read something the other then changed, so no one-at-a-time order could explain the result. Postgres cancels one of them, at COMMIT.",
+          msgs: [
+            { from: "a", to: "db", label: "INSERT · COMMIT" },
+            { from: "b", to: "db", label: "INSERT · COMMIT" },
+            { from: "db", to: "b", label: "ERROR 40001", tone: "bad" },
+          ],
+          badges: { a: { text: "booked", tone: "ok" }, db: { text: "100 booked", tone: "ok" }, b: { text: "error: retry", tone: "warn" } },
+          log: [
+            "B: COMMIT",
+            "B! ERROR:  could not serialize access due to read/write dependencies among transactions   (SQLSTATE 40001)",
+            "B! DETAIL:  Reason code: Canceled on identification as a pivot, during commit attempt.",
+            "B! HINT:  The transaction might succeed if retried.",
+            'after: SELECT count(*) … → "100"',
+          ],
+          result: { ok: true, text: "100 bookings · B must retry" },
+        },
+      ],
+    },
+  ],
+};
