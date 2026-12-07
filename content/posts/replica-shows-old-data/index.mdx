@@ -1,0 +1,476 @@
+---
+title: "You Just Saved It. Why Does the Page Still Show the Old Data?"
+subtitle: "The save said UPDATE 1, and the very next read, from the replica, returned the old name: 958 times in 1,000. We built a Postgres replica and timed how far behind it runs. Then we froze it for 31 seconds with one report, let a forgotten replication slot fill the primary's disk, and lost two sign-ups in a failover."
+date: 2026-12-07
+series: 4
+roadmap: [74, 75]
+tags: [databases, postgres, replication, wal, debugging]
+author: adarshdebata
+thumb: replica
+summary: "A Postgres replica is a copy of the database that keeps replaying the primary's write-ahead log. By default COMMIT doesn't wait for it, so a read sent to the replica right after a save returned the old value 958 times in 1,000, and the replica caught up a median of 4.2 ms later. One 40-second report on the replica paused replay for 31 seconds, until Postgres cancelled the report with 'conflict with recovery'. Synchronous commit cost about 4 ms per save: with 'on' (wait for the replica's disk) 2 reads in 1,000 were still stale, with remote_apply none were, and with the only synchronous replica down every write hung. A replication slot left behind by a switched-off replica made the primary keep 3.6 GB of log, with no limit by default. After an asynchronous failover, two confirmed sign-ups were gone, and the old primary came back as a second primary."
+---
+
+**You use it every day. But do you actually know what happens underneath?** [The last post](/posts/database-fine-app-timing-out/) ended with one way to take load off a busy database: send the reads somewhere else. This post is about that somewhere else, a <Term id="read-replica">read replica</Term>, and why it sometimes shows you the past.
+
+## What you see
+
+A user changes their name and clicks Save. The API answers 204, the page reloads, and it shows the old name. They click Save again, or refresh, and now the new name is there. Your logs show the UPDATE succeeded. Nobody can reproduce it on their laptop, where the app talks to a single database.
+
+The app writes to one database and reads from another, like many apps behind a managed Postgres with read replicas:
+
+```js title="writes go to the primary, reads go to the replica"
+app.put("/profile", async (req, res) => {
+  await primary.query("UPDATE profiles SET name = $1 WHERE id = $2", [req.body.name, req.user.id]);
+  res.sendStatus(204);
+});
+
+app.get("/profile", async (req, res) => {
+  const { rows } = await replica.query("SELECT name FROM profiles WHERE id = $1", [req.user.id]);
+  res.json(rows[0]);
+});
+```
+
+We ran the same two queries from a Node.js script against a real primary and replica, both PostgreSQL 18.7 in Docker on one laptop: save a new name on the primary, then read it straight back from the replica.
+
+```text title="one save, one read (real output)"
+example: saved 'Asha 1', replica said 'Asha', new name visible after 3.6 ms (1 more reads)
+```
+
+<Predict
+  question="We saved a new name 1,000 times and read each one back from the replica straight away. One laptop, both databases idle. How many reads returned the old name?"
+  options={[
+    "None: they're on the same machine",
+    "A few, under 1%",
+    "About half",
+    "Almost all of them",
+  ]}
+  answer={3}
+>
+**958 of 1,000**, and 967 in a second run. The primary confirms a COMMIT as soon as the change is safe on its own disk. It doesn't wait for the replica, which gets the change a few milliseconds later. A read that arrives in between gets the old row. No error, no warning, just the past.
+</Predict>
+
+## What's underneath
+
+### A replica is a copy that never stops recovering
+
+[The crash post](/posts/database-crashed-mid-write/) showed that every change is first written to the <Term id="wal">write-ahead log</Term> (WAL), and that after a crash Postgres rebuilds its data by replaying that log. <Term id="replication">Replication</Term> uses the same log. A replica is a copy of the primary's data folder that replays the primary's WAL, again and again, for as long as it runs.
+
+The copy is made with `pg_basebackup`, while the primary keeps working:
+
+```text title="pg_basebackup -h pg-lab -U replicator -D … -R -X stream -c fast -v (real output, shortened)"
+pg_basebackup: write-ahead log start point: 0/28000028 on timeline 1
+pg_basebackup: starting background WAL receiver
+pg_basebackup: write-ahead log end point: 0/28000158
+pg_basebackup: base backup completed
+```
+
+It took 33 seconds for our 245 MB of databases. `-R` left two things in the copy: an empty file called `standby.signal`, which tells Postgres to start as a replica, and the connection details for the primary:
+
+```text title="postgresql.auto.conf in the copy (real output, shortened)"
+primary_conninfo = 'user=replicator password=… channel_binding=prefer host=''pg-lab'' port=5432 sslmode=prefer …'
+```
+
+Started on that copy, Postgres enters standby mode. It replays the log it already has, connects to the primary, and asks for the rest. A process on the primary (the WAL sender) streams new log to a process on the replica (the WAL receiver) as it's written:
+
+```text title="the replica's log as it starts (real output, shortened)"
+LOG:  entering standby mode
+LOG:  redo starts at 0/28000028
+LOG:  consistent recovery state reached at 0/28000158
+LOG:  database system is ready to accept read-only connections
+LOG:  started streaming WAL from primary at 0/29000000 on timeline 1
+```
+
+The replica answers queries while it replays, but only reads. Anything else gets:
+
+```text title="writing to the replica (real output)"
+$ psql -c "INSERT INTO accounts (id, owner, balance) VALUES (9, 'account 9', 1.00)"
+ERROR:  cannot execute INSERT in a read-only transaction
+```
+
+### From the primary's COMMIT to your read
+
+A change travels through four steps before a query on the replica can see it. The primary sends the WAL; the replica writes it to its own `pg_wal`, flushes it to disk, and replays it into its tables. The primary's `pg_stat_replication` view shows how far each replica has got, as a position in the log, an <Term id="lsn">LSN</Term>:
+
+```text title="SELECT … FROM pg_stat_replication; on the primary (real output, some columns left out)"
+   state   | sync_state |  sent_lsn  | write_lsn  | flush_lsn  | replay_lsn |    write_lag    |    flush_lag    |   replay_lag
+-----------+------------+------------+------------+------------+------------+-----------------+-----------------+-----------------
+ streaming | async      | 1/A6000060 | 1/A6000060 | 1/A6000060 | 1/A6000060 | 00:00:00.071906 | 00:00:00.082689 | 00:00:00.082854
+```
+
+Only the last step, replay, changes what queries on the replica see. And `sync_state` says `async`: by default the primary's COMMIT waits for its own disk and nothing else. The replica does its four steps afterwards, in the background. That gap, between a commit on the primary and its replay on the replica, is <Term id="replication-lag">replication lag</Term>, and every read sent to a replica can fall into it.
+
+### How big is the gap?
+
+We saved 1,000 times and read each save back from the replica at once, then polled the replica until it showed the new name:
+
+```text title="1,000 saves, each read back from the replica at once (real output, two runs, reformatted)"
+run 1:  reads that returned the OLD name: 967 of 1000 · new name visible after: median 4.6 ms, max 452.9 ms
+run 2:  reads that returned the OLD name: 958 of 1000 · new name visible after: median 4.2 ms, max 21.3 ms
+```
+
+A few milliseconds, on idle databases a few centimetres apart. Between data centres, every step also waits for the network, and under heavy load, replay can fall further behind. A replica isn't wrong. It's late, and a read that comes straight after a write is almost always earlier than the replica.
+
+Volume alone doesn't have to make it worse. A batch UPDATE of a million rows wrote 712 MB of WAL over 170 seconds, and the replica streamed it as it came: right after the batch, it was 0 bytes behind. What makes a replica fall far behind is replay that stops. Step through the read above, and four other ways a replica shows you the past, or worse:
+
+<ReplicaFlow />
+
+### When milliseconds become 31 seconds
+
+Replicas are a popular place for reports, so we ran one: 40 seconds long (a count, plus `pg_sleep(40)` standing in for the slow part). Meanwhile, on the primary, an UPDATE left an old row version behind and VACUUM removed it, the routine cleanup from [the same-row post](/posts/two-requests-same-row/).
+
+The primary doesn't know about queries on the replica. But the replica has to replay that cleanup, and it would delete row versions the report might still need. So replay stops and waits:
+
+```text title="the replica's log, with log_recovery_conflict_waits = on (real output, shortened)"
+LOG:  recovery still waiting after 1030.149 ms: recovery conflict on snapshot
+DETAIL:  Conflicting process: 100.
+CONTEXT:  WAL redo at 0/5E937898 for Heap2/PRUNE_VACUUM_SCAN: snapshotConflictHorizon: 290381, …
+```
+
+Replay is one stream, applied in order, so nothing behind the cleanup could be applied either. A user saved a new name, and for the next 31 seconds every read from the replica returned the old one:
+
+```text title="reading from the replica every 250 ms after the save (real output, reformatted)"
+ 4.1 s  still the old name · primary: replay_lag 347.698 ms, 46 kB not yet replayed
+14.3 s  still the old name · primary: replay_lag 10.35 s
+29.6 s  still the old name · primary: replay_lag 22.97 s · replica's last replayed commit 27.1 s ago
+34.2 s  shows the new name (31.14 s after the save)
+```
+
+Replay waits for `max_standby_streaming_delay`, 30 seconds by default, which the docs call "the maximum total time allowed to apply WAL data once it has been received from the primary server". Then the replica cancels the query in the way:
+
+```text title="the report (real output)"
+ERROR:  canceling statement due to conflict with recovery
+DETAIL:  User query might have needed to see row versions that must be removed.
+```
+
+Its SQLSTATE is 40001, the same as a serialization failure, so retry logic that handles one handles both. Notice who paid: the report was cancelled, and every user reading from that replica saw 31-second-old data.
+
+The other choice is `hot_standby_feedback = on`. The replica then tells the primary which row versions its queries still need, and VACUUM leaves them alone. Same test, with it on:
+
+```text title="the same test with hot_standby_feedback = on (real output, reformatted)"
+primary: VACUUM: tuples: 0 removed, 3 remain, 1 are dead but not yet removable
+ 2.1 s  replica: shows the new name (0.06 s after the save)
+40.8 s  report: finished normally after 40.4 s
+```
+
+No stale reads, no cancelled report. In the docs' words, it "can be used to eliminate query cancels caused by cleanup records, but can cause database bloat on the primary for some workloads": dead rows wait on the primary for as long as the replica's longest query runs. Long reports belong on a replica of their own, where a delay hurts nobody else.
+
+### Synchronous replication: make COMMIT wait
+
+You can make the primary wait for a replica before it confirms a COMMIT. That's <Term id="synchronous-replication">synchronous replication</Term>: list the replica in `synchronous_standby_names` (`'*'` "matches any standby name") and choose how far to wait with `synchronous_commit`. We repeated the 1,000 saves with each setting:
+
+| `synchronous_commit` | COMMIT waits until | Median save | Reads that saw the old name |
+| --- | --- | --- | --- |
+| `on`, no synchronous replica (the default) | the WAL is on the primary's disk | 5.3 ms | 958 of 1,000 |
+| `on`, with a synchronous replica | the WAL is on the replica's disk too | 9.5 ms | 2 of 1,000 |
+| `remote_apply` | the replica has replayed it | 9.3 ms | 0 of 1,000 |
+
+`on` protects the data: a committed change is on two disks. It doesn't make it visible, because on disk isn't replayed, which is why two reads were still stale. Only `remote_apply` waits until, as the docs put it, the change "has become visible to queries on the standby(s)". Here that cost about 4 ms per save. Between data centres, every save also pays a network round trip.
+
+The catch comes when the replica goes away. We stopped our only synchronous replica and saved once more:
+
+```text title="pg_stat_activity, 10 seconds after the UPDATE was sent (real output)"
+ pid | state  | wait_event_type | wait_event | waiting_s |                             query
+-----+--------+-----------------+------------+-----------+---------------------------------------------------------------
+ 931 | active | IPC             | SyncRep    |       9.4 | UPDATE profiles SET name = 'Asha (replica down)' WHERE id = 1
+(1 row)
+```
+
+It would have waited until the replica came back: the docs say commits "will wait until all the standby servers which are considered as synchronous confirm receipt of their data". Meanwhile other sessions still read the old name, because a change isn't visible to anyone until the wait ends. Cancelling it gave this:
+
+```text title="the UPDATE, after pg_cancel_backend(931) (real output)"
+WARNING:  canceling wait for synchronous replication due to user request
+DETAIL:  The transaction has already committed locally, but might not have been replicated to the standby.
+UPDATE 1
+```
+
+Committed anyway, with a warning that's easy to miss. With one synchronous replica, that replica's outage is the primary's outage for writes. That's why synchronous setups name several candidates, for example `ANY 1 (replica_a, replica_b)`, so any one of them can confirm. And `synchronous_commit` can be set per transaction (`SET LOCAL synchronous_commit = remote_apply`), so only the writes that need it pay for it.
+
+### The slot that fills the primary's disk
+
+[The crash post](/posts/database-crashed-mid-write/) promised this one: a `pg_wal` folder that grows until the disk fills.
+
+Normally the primary recycles old WAL after each checkpoint, keeping the folder near `max_wal_size` (1 GB by default). A replica that falls further behind than that comes back to find the log it needs is gone:
+
+```text title="a replica that fell too far behind, without a slot (real output)"
+FATAL:  could not receive data from WAL stream: ERROR:  requested WAL segment 00000001000000000000005E has already been removed
+```
+
+A <Term id="replication-slot">replication slot</Term> prevents that. It's a bookmark on the primary for one replica: the primary keeps all WAL the replica hasn't received yet. We gave our replica a slot, switched the replica off, and didn't remove the slot, which is what happens when a replica is retired or a test environment is torn down. Then a batch job ran on the primary, twice:
+
+```text title="pg_replication_slots and pg_wal on the primary (real output, reformatted)"
+replica connected:    replica_1  active t  wal_status reserved  retained 0 bytes   pg_wal: 864.0M (54 segment files)
+after batch job 1:    replica_1  active f  wal_status extended  retained 1332 MB   pg_wal: 1.3G (85 segment files)
+after batch job 2:    replica_1  active f  wal_status extended  retained 3651 MB   pg_wal: 3.6G (233 segment files)
+```
+
+`max_wal_size` didn't matter: `wal_status extended` means the slot is holding log beyond it. The docs are plain about the default: "If max_slot_wal_keep_size is -1 (the default), replication slots may retain an unlimited amount of WAL files". And about where that ends: "If the disk holding the WAL files grows full, database server panic and consequent shutdown might occur."
+
+`max_slot_wal_keep_size` sets a limit. We set it to 1 GB, and the next checkpoint gave up on the slot:
+
+```text title="max_slot_wal_keep_size = '1GB', then CHECKPOINT (real output)"
+LOG:  invalidating obsolete replication slot "replica_1"
+DETAIL:  The slot's restart_lsn 0/5E981A38 exceeds the limit by 2892490184 bytes.
+HINT:  You might need to increase "max_slot_wal_keep_size".
+pg_wal on disk: 992.0M (62 segment files)
+```
+
+The primary's disk was safe. The replica wasn't. When we switched it back on, it couldn't stream, and never will, because the log it needs is deleted. But it started, and it answered queries:
+
+```text title="the replica, back on (real output, shortened and reformatted)"
+LOG:  database system is ready to accept read-only connections
+FATAL:  could not start WAL streaming: ERROR:  can no longer access replication slot "replica_1"
+DETAIL:  This replication slot has been invalidated due to "wal_removed".
+
+replica: SELECT now() - pg_last_xact_replay_timestamp()  → 00:08:58.274998
+replica: SELECT name FROM profiles WHERE id = 1          → 'Asha (replica down)'   (the primary says 'Asha Rao')
+replica: SELECT count(*) FROM wal_filler                 → ERROR:  relation "wal_filler" does not exist   (the primary has 6,000,000 rows)
+```
+
+A replica that can't catch up doesn't go down. It keeps serving data from the moment it fell behind, nine minutes old and getting older, until someone notices. The only fix is a fresh copy with `pg_basebackup`.
+
+### Failover: what the replica never got
+
+The other reason to run a replica is to take over when the primary dies: a <Term id="failover">failover</Term>. With asynchronous replication, the question is what the replica hadn't received yet. We cut the network between the two, let the app save two sign-ups on the primary, and killed the primary:
+
+```text title="the primary, just before it died (real output, shortened)"
+INSERT 0 2
+
+  state    |  sent_lsn  | replay_lsn | primary_lsn
+-----------+------------+------------+-------------
+ streaming | 1/A8000680 | 1/A8000450 | 1/A8000680
+```
+
+Note that the primary still said `streaming`, with everything "sent". Only `replay_lsn` showed that nothing had arrived. Then we promoted the replica with `SELECT pg_promote()`:
+
+```text title="the replica becomes the primary (real output, shortened)"
+LOG:  redo done at 1/A8000418
+LOG:  last completed transaction was at log time 2026-12-07 04:40:52.792143+00
+LOG:  selected new timeline ID: 2
+LOG:  database system is ready to accept connections
+
+new primary: SELECT id, name FROM profiles  → 1 | Asha Rao   (1 row)
+```
+
+The two sign-ups were gone. The app had told both users they were registered. Asynchronous replication can lose the last commits in a failover: how many depends on how far behind the replica was when the primary died.
+
+Then the old primary was restarted. It recovered from its own log and came back as a primary, with the two sign-ups, still accepting writes. We wrote a row 4 to each:
+
+```text title="two primaries (real output)"
+pg-lab:     timeline 1  rows: 1=Asha Rao, 2=Ravi, 3=Meera, 4=Kiran (old primary)
+pg-replica: timeline 2  rows: 1=Asha Rao, 4=Kiran (new primary)
+```
+
+Two databases, both taking writes, with different data. That's <Term id="split-brain">split brain</Term>. The docs on failover say you need a way to tell the old primary that it no longer is one, "which is necessary to avoid situations where both systems think they are the primary, which will lead to confusion and ultimately data loss." The old primary can only come back as a replica of the new one, rebuilt with `pg_basebackup` or rewound with `pg_rewind`. Tools built for this, such as [Patroni](https://patroni.readthedocs.io/), decide when to promote and keep an old primary from coming back as one.
+
+### Getting read-your-writes back
+
+The promise users expect is <Term id="read-your-writes">read-your-writes</Term>: once I've saved it, I see it. Pick a fix per page, from cheapest to most expensive:
+
+1. **Don't read back what you just wrote.** `UPDATE … RETURNING name` gives you the saved row from the primary. Render the response from that, and the stale read never happens.
+2. **Send a user's reads to the primary for a short while after they write.** Store the time of their last write in the session, and read from the primary for a few seconds after it.
+3. **Check how far the replica has got.** After the save, ask the primary for its current LSN. Before reading, ask the replica whether it has replayed that far, and read from the primary if not:
+
+```js title="read-your-writes with an LSN check"
+// after the save, on the primary: remember where the log was
+const { rows } = await primary.query("SELECT pg_current_wal_lsn() AS lsn");
+session.lastWriteLsn = rows[0].lsn;
+
+// before a read: is the replica past that point?
+const check = await replica.query("SELECT pg_last_wal_replay_lsn() >= $1::pg_lsn AS caught_up", [session.lastWriteLsn]);
+const db = check.rows[0].caught_up ? replica : primary;
+```
+
+```text title="1,000 saves, each read back through the LSN check (real output)"
+reads answered by the replica: 602, by the primary: 398
+reads that returned the old name: 0
+median save + read: 11.3 ms · example LSN: 1/A6021F48
+reads 50 ms after the save: 200 of 200 answered by the replica
+```
+
+No stale reads, and the replica still served most of them. A moment later, it served all of them.
+
+4. **On PostgreSQL 19, let the replica wait.** Version 19, released in November 2026, adds a `WAIT FOR LSN` command that blocks until the replica has replayed a position, with a timeout. We tried it on 19.0:
+
+```text title="PostgreSQL 19.0, on the replica (real output)"
+$ psql -c "WAIT FOR LSN '0/030052A8' WITH (TIMEOUT '1s')" -c "SELECT name FROM profiles WHERE id = 1"
+ status
+---------
+ success
+(1 row)
+
+   name
+----------
+ Asha Rao
+(1 row)
+
+$ psql -c "WAIT FOR LSN '0/040052E0' WITH (TIMEOUT '100ms')"
+ERROR:  timed out while waiting for target LSN 0/040052E0 to be replayed; current standby_replay LSN 0/030052E0
+```
+
+With `NO_THROW`, a timeout comes back as the status `timeout` instead of an error, and the app can read from the primary instead.
+
+5. **Make the write wait.** With a synchronous replica configured, `SET LOCAL synchronous_commit = remote_apply` in the transactions whose results must be visible everywhere at once. Accept the extra latency, and the hang when the synchronous replica is down.
+
+Most pages don't need any of this. A product list a few milliseconds old is fine. A profile right after Save, a payment's status, or a stock count before an order is not.
+
+<Callout type="story" title="Think of it like this">
+Head office keeps the ledger. A branch keeps a copy, and a clerk copies each new line as it arrives from head office. Pay at head office, walk straight to the branch, and the clerk may not have written your line yet (a stale read). If the clerk waits for someone to finish reading an old page before tearing it out, every new line waits too (a long report). Head office can promise to keep every page until a branch has copied it, but if that branch closes for good and nobody tells head office, the pages pile up until the room is full (a forgotten slot). And if head office burns down, the branch becomes head office, minus whatever was still in the post (a failover).
+</Callout>
+
+## What breaks
+
+| What you see | What's really happening | Fix |
+| --- | --- | --- |
+| The old value right after a save; a refresh fixes it | The read went to a replica that hadn't replayed the write yet | `RETURNING`; read from the primary after a write; an LSN check; `WAIT FOR LSN` on PostgreSQL 19 |
+| A replica seconds or minutes behind, while long queries run on it | Replay is waiting for a conflicting query, for up to `max_standby_streaming_delay` | Short queries on serving replicas; a separate replica for reports; `hot_standby_feedback` if the primary can afford the dead rows |
+| `ERROR: canceling statement due to conflict with recovery` on the replica | Replay needed to remove row versions the query might still see | Retry (SQLSTATE 40001); the same fixes |
+| Every write hangs; `wait_event` is `SyncRep` | Synchronous replication, and the synchronous replica is down | Several candidates (`ANY 1 (…)`); `remote_apply` only where needed |
+| `WARNING: canceling wait for synchronous replication` | The wait was cancelled; the transaction is committed locally only | Treat it as "maybe not replicated", not as a failure |
+| `pg_wal` grows past `max_wal_size` until the disk fills | A replication slot whose replica is gone (`active` = `f`) | Drop the slot or bring the replica back; set `max_slot_wal_keep_size`; alert on retained WAL |
+| `requested WAL segment … has already been removed` or `can no longer access replication slot` | The WAL the replica needs is deleted; it can never catch up | Rebuild it with `pg_basebackup`, and take it out of service until then |
+| Rows saved just before a failover are missing | Asynchronous replication: they never reached the replica | Synchronous replication for data you can't lose |
+| Two databases accepting writes after a failover | The old primary came back as a primary: split brain | Fence the old primary; rebuild or `pg_rewind` it as a replica |
+| `cannot execute INSERT in a read-only transaction` | A write was sent to the replica | Route writes to the primary; `pg_is_in_recovery()` tells you which one you're on |
+
+## Field notes: is the replica behind, and by how much?
+
+<Steps>
+<Step title="Ask the primary">
+`SELECT application_name, state, sync_state, replay_lag, pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS bytes_behind FROM pg_stat_replication;` A replica missing from this view isn't connected at all. The `*_lag` columns only change when the replica reports in, so they jump rather than climb: ours sat at 12.95 s for five seconds while the replica fell further behind. `bytes_behind` is the steadier number.
+</Step>
+<Step title="Ask the replica">
+`SELECT pg_is_in_recovery(), now() - pg_last_xact_replay_timestamp();` tells you how old the newest change it has replayed is. On a quiet primary this grows even when the replica is fully caught up, because nothing new is being committed. Read it next to the primary's numbers, not alone. `pg_stat_wal_receiver` shows the replica's connection to the primary; its `status` should be `streaming`.
+</Step>
+<Step title="Look for forgotten slots">
+`SELECT slot_name, active, wal_status, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained FROM pg_replication_slots;` An inactive slot with growing `retained` is a disk filling up. Alert on it, and on `wal_status` turning `extended`, `unreserved` or `lost`.
+</Step>
+<Step title="Read the replica's log">
+Turn on `log_recovery_conflict_waits` to get "recovery still waiting after … recovery conflict" lines, which name the process in the way. Two other lines mean "rebuild this replica": `requested WAL segment … has already been removed` and `can no longer access replication slot`.
+</Step>
+<Step title="Count the cancelled queries">
+On the replica, `SELECT * FROM pg_stat_database_conflicts;` counts queries cancelled by replay, by cause. `confl_snapshot` went from 0 to 1 in our report test.
+</Step>
+<Step title="Decide which reads may be stale">
+Go through the pages that read from a replica and ask: is a few seconds old acceptable here? Send the ones where it isn't, usually anything shown right after the user's own write, to the primary or behind an LSN check.
+</Step>
+</Steps>
+
+## What developers often get wrong
+
+**"Replication is instant."** 958 of 1,000 reads right after a save returned the old value, on one laptop.
+
+**"A replica is either up to date or down."** Ours couldn't stream at all, and still answered every query, with data nine minutes old.
+
+**"Synchronous replication means the replica shows my write."** `on` waits for the replica's disk, not its replay: 2 reads in 1,000 were still stale. Only `remote_apply` waits for visibility.
+
+**"Synchronous replication is the safe choice."** It protects committed data. With one synchronous replica, it also turns that replica's outage into a write outage.
+
+**"Replication slots look after themselves."** A slot whose replica is gone keeps WAL forever by default: 3.6 GB after two batch jobs here.
+
+**"Failover loses nothing."** Two sign-ups confirmed to their users were gone after ours.
+
+**"A replica is a backup."** Every change reaches it within milliseconds, mistakes included: a bad UPDATE or a dropped table replays just as fast. Backups are a separate job.
+
+## Summary
+
+<FiveQuestions
+  problem="Keeping a second, up-to-date copy of the database, to share the read load and to take over if the primary fails."
+  sees="The old value right after a save, fixed by a refresh; a replica seconds or minutes behind; reports cancelled with 'conflict with recovery'; writes stuck on SyncRep; pg_wal growing until the disk fills; rows missing after a failover."
+  underneath="The primary streams its write-ahead log to the replica, which writes, flushes and replays it: crash recovery that never ends. By default COMMIT doesn't wait for any of that, so the replica is always a little behind, and replay is one ordered stream that a single conflicting query can pause. Replication slots make the primary keep WAL until each replica has received it."
+  breaks="Reads right after writes return old data; long queries on the replica pause replay for up to max_standby_streaming_delay; a synchronous replica that goes down stops every write; a forgotten slot fills the primary's disk; an asynchronous failover loses the last commits and can leave two primaries."
+  misconception="That replication is instant, that a replica is either current or down, that synchronous means visible, that slots look after themselves, that failover loses nothing, and that a replica is a backup."
+/>
+
+## Test yourself
+
+<Quiz
+  questions={[
+    {
+      q: "The app saved on the primary and read from the replica straight after. How often did it get the old value in our test?",
+      options: ["Never", "2 times in 1,000", "958 times in 1,000", "Only under heavy load"],
+      answer: 2,
+      why: "Replication is asynchronous by default: COMMIT returns before the replica has replayed the change. It caught up a median of 4.2 ms later.",
+    },
+    {
+      q: "Which step makes a change visible to queries on the replica?",
+      options: ["Receiving the WAL", "Writing the WAL to its pg_wal", "Replaying the WAL", "The primary's next checkpoint"],
+      answer: 2,
+      why: "pg_stat_replication tracks the sent, write, flush and replay positions. Only replay changes what queries on the replica see.",
+    },
+    {
+      q: "A 40-second report ran on the replica while VACUUM cleaned up on the primary. What happened?",
+      options: ["Nothing", "Replay paused for 31 s, every read from the replica was stale, then the report was cancelled", "The primary's VACUUM waited for the report", "The replica crashed"],
+      answer: 1,
+      why: "Replay waits up to max_standby_streaming_delay (30 s) for a conflicting query, and everything behind it in the log waits too.",
+    },
+    {
+      q: "With a synchronous replica and synchronous_commit = on, can a read on the replica right after COMMIT still be stale?",
+      options: ["No, never", "Yes: on waits for the replica to flush the WAL, not to replay it", "Only if the network is slow", "Only for DELETE"],
+      answer: 1,
+      why: "2 reads in 1,000 were stale with on. Only remote_apply waits until the change is visible on the replica: 0 in 1,000.",
+    },
+    {
+      q: "The only synchronous replica goes down. What happens to writes on the primary?",
+      options: ["They switch to asynchronous automatically", "They wait on SyncRep until the replica returns or the wait is cancelled", "They fail at once with an error", "They queue on the replica"],
+      answer: 1,
+      why: "Cancelling the wait leaves the transaction committed locally, with a warning. That's why synchronous setups name more than one candidate.",
+    },
+    {
+      q: "A replica was switched off and its replication slot left on the primary. What grows?",
+      options: ["Nothing", "The primary's pg_wal: 3.6 GB after two batch jobs here, past max_wal_size", "The replica's disk", "The number of connections"],
+      answer: 1,
+      why: "A slot keeps all WAL its replica hasn't received. By default (max_slot_wal_keep_size = -1) there's no limit.",
+    },
+    {
+      q: "After max_slot_wal_keep_size invalidated the slot, what did the replica do when it came back?",
+      options: ["Caught up on its own", "Refused every connection", "Answered queries with data nine minutes old, while failing to stream", "Became a primary"],
+      answer: 2,
+      why: "It can never catch up without the deleted WAL, yet it still serves reads. Watch how far behind a replica is, not just whether it's up.",
+    },
+    {
+      q: "With asynchronous replication, the primary committed two rows and died before sending them. After the replica was promoted, where were they?",
+      options: ["On the new primary", "Only on the old primary, which then came back as a second primary", "In the replica's pg_wal", "Nowhere: Postgres rolled them back everywhere"],
+      answer: 1,
+      why: "The commits never reached the replica, so the new primary lost them. The restarted old primary still had them and accepted writes: split brain.",
+    },
+  ]}
+/>
+
+## Interview questions you should be able to answer
+
+<Interview>
+<Question q="How does streaming replication work in PostgreSQL?">
+A replica starts from a copy of the primary's data folder, usually made with pg_basebackup, and runs in standby mode. A WAL sender process on the primary streams write-ahead log to a WAL receiver on the replica, which writes it to disk, flushes it and replays it, the same mechanism as crash recovery, continuously. The replica can serve read-only queries while it replays. pg_stat_replication on the primary shows each replica's sent, write, flush and replay positions and lag.
+</Question>
+<Question q="Users save something and the page shows the old value. You use read replicas. What's happening, and how do you fix it?">
+Replication is asynchronous by default, so the primary confirms the commit before the replica has replayed it, and a read sent to the replica right after the write sees the old row. The fix is read-your-writes for the reads that need it: return the written data from the write itself (RETURNING), read from the primary for a short time after a user writes, or record the primary's LSN after the write and read from the replica only once pg_last_wal_replay_lsn has passed it (or wait with WAIT FOR LSN on PostgreSQL 19). For a few critical writes, synchronous_commit = remote_apply makes the commit wait until the change is visible on the synchronous replica.
+</Question>
+<Question q="What is replication lag, and how do you measure it?">
+The delay between a change committing on the primary and being replayed on the replica. Measure it on the primary with pg_stat_replication: write_lag, flush_lag and replay_lag, and the byte distance between pg_current_wal_lsn() and replay_lsn. On the replica, now() minus pg_last_xact_replay_timestamp() gives the age of the newest replayed transaction, though that grows on an idle primary even when nothing is missing. Common causes of large lag are queries on the replica that conflict with replay, slow replica disks or networks, and the replica being disconnected.
+</Question>
+<Question q="What's the difference between synchronous_commit = on and remote_apply, and what's the risk of synchronous replication?">
+With a synchronous standby configured, on makes COMMIT wait until the standby has flushed the WAL to disk, which protects against losing the transaction but doesn't make it visible there yet. remote_apply waits until the standby has replayed it, so queries on the standby see it. Both add at least a network round trip to every commit. The risk is availability: if the synchronous standbys can't confirm, commits wait until one comes back, so production setups list several candidates, for example ANY 1 of two standbys, and use the stricter levels only where needed.
+</Question>
+<Question q="What is a replication slot, and what can go wrong with one?">
+A slot records how far one replica has received the WAL, and the primary keeps all WAL after that point, so a replica that disconnects can catch up later. If the replica never comes back and the slot isn't dropped, the primary keeps WAL forever: pg_wal grows past max_wal_size until the disk fills and the server can shut down. Monitor pg_replication_slots for inactive slots and retained size, drop slots of retired replicas, and set max_slot_wal_keep_size, knowing that a slot invalidated by that limit means its replica must be rebuilt.
+</Question>
+<Question q="What can go wrong during a failover with asynchronous replication?">
+Transactions committed on the primary but not yet received by the replica are lost when the replica is promoted, even though clients were told they succeeded. And if the old primary restarts without being fenced, it comes back as a primary with its own extra data, so two databases accept writes and diverge: split brain. It has to be stopped, then rebuilt or rewound with pg_rewind to follow the new primary. Failover managers such as Patroni automate promotion and fencing; synchronous replication limits the data loss.
+</Question>
+</Interview>
+
+## What's next
+
+That's the end of **Week 4: Databases Under the Hood**. You've seen [what SELECT actually does](/posts/you-ran-select/), [why an index doesn't always help](/posts/you-added-an-index/), [why a crash doesn't lose committed data](/posts/database-crashed-mid-write/), [who wins when two requests update one row](/posts/two-requests-same-row/), [who a stuck query is waiting for](/posts/your-query-is-stuck/), [why the app times out while the database is fine](/posts/database-fine-app-timing-out/), and now why a replica shows you the past.
+
+This post ended with two databases that disagreed, and two users told "you're registered" by a database that then forgot them. That's where the next series picks up: **Distributed Systems**, where every network call can fail, time out, or succeed without telling you. [See the series](/series/5/).
+
+### Sources and further reading
+
+- PostgreSQL docs: [log-shipping standby servers](https://www.postgresql.org/docs/18/warm-standby.html), covering streaming replication, replication slots and synchronous replication
+- PostgreSQL docs: [hot standby](https://www.postgresql.org/docs/18/hot-standby.html), on queries on a replica and conflicts with recovery
+- PostgreSQL docs: [replication settings](https://www.postgresql.org/docs/18/runtime-config-replication.html): `synchronous_standby_names`, `max_slot_wal_keep_size`, `max_standby_streaming_delay`, `hot_standby_feedback`; and [`synchronous_commit`](https://www.postgresql.org/docs/18/runtime-config-wal.html)
+- PostgreSQL docs: [failover](https://www.postgresql.org/docs/18/warm-standby-failover.html), [pg_basebackup](https://www.postgresql.org/docs/18/app-pgbasebackup.html) and [pg_rewind](https://www.postgresql.org/docs/18/app-pgrewind.html)
+- PostgreSQL docs: [pg_stat_replication](https://www.postgresql.org/docs/18/monitoring-stats.html), [pg_replication_slots](https://www.postgresql.org/docs/18/view-pg-replication-slots.html) and [monitoring disk usage](https://www.postgresql.org/docs/18/diskusage.html)
+- PostgreSQL 19 docs: [WAIT](https://www.postgresql.org/docs/19/sql-wait.html)
+- [Patroni](https://patroni.readthedocs.io/), a widely used tool for Postgres high availability and failover
