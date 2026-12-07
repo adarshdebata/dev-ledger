@@ -18,7 +18,13 @@ export type ActorIcon =
   | "registry"
   | "container"
   | "database"
-  | "internet";
+  | "internet"
+  | "memory"
+  | "disk"
+  | "log"
+  | "lock"
+  | "pool"
+  | "replica";
 export type FlowActor = { id: string; label: string; sub?: string; icon: ActorIcon };
 export type FlowMsg = { from: string; to: string; label: string; tone?: Tone };
 export type FlowStep = {
