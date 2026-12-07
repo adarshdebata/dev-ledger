@@ -200,6 +200,7 @@ export const weeks: Week[] = [
       {
         day: 2,
         title: "You Added an Index. Why Is the Query Still Slow?",
+        slug: "you-added-an-index",
         about:
           "How a B-tree finds one row in a million by reading four pages, why the planner sometimes walks past your index, what every index costs your writes, and why page 5,000 of a list is slow when page 1 is instant.",
       },
