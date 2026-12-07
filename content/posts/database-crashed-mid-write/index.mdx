@@ -1,0 +1,360 @@
+---
+title: "The Database Crashed Mid-Write. Why Is Your Data Still There?"
+subtitle: "Postgres said COMMIT, and the table file on disk still didn't have the row. We killed Postgres in the middle of a write, watched it rebuild everything from its log in 0.01 seconds, deleted that log to see what happens, and turned off one setting that lost 1,711 payments the app thought were saved."
+date: 2026-12-07
+series: 4
+roadmap: [65, 72, 73]
+tags: [databases, postgres, wal, durability, debugging]
+author: adarshdebata
+thumb: wal
+summary: "An INSERT changes a page in memory and first writes a small record of the change to the write-ahead log. COMMIT waits for the log to reach the disk, and nothing else: right after COMMIT our row was in the log file and not in the table file. A checkpoint writes the table file later. When we killed Postgres, it replayed the log on start and every committed row came back, while the uncommitted one didn't. The first change to a page after a checkpoint logs the whole page, which is why one INSERT wrote 23 KB of log and the next 200 bytes. An fsync took 4.4 ms on this laptop, so synchronous_commit = off made inserts 35 times faster and lost 1,711 confirmed commits in a crash. Deleting pg_wal stopped Postgres from starting, and pg_resetwal silently dropped a committed payment."
+---
+
+**You use it every day. But do you actually know what happens underneath?** Your app inserts a payment, Postgres answers `COMMIT`, and you tell the customer it's done. A second later the server dies: a power cut, the out-of-memory killer, a cloud machine replaced under you. The payment wasn't in the table's file on disk yet. Postgres will still give it back. This post shows how, with real files and real crashes, and shows the one setting that quietly turns that protection off.
+
+## What you see
+
+Postgres starts again after the crash. Its log says this:
+
+```text title="docker logs, the first start after the crash (real output, shortened)"
+LOG:  database system was interrupted; last known up at 2026-12-07 02:30:01 UTC
+LOG:  database system was not properly shut down; automatic recovery in progress
+LOG:  redo starts at 0/21D42DA8
+LOG:  invalid record length at 0/21D4ACB0: expected at least 24, got 0
+LOG:  redo done at 0/21D4AC78 system usage: CPU: user: 0.01 s, system: 0.00 s, elapsed: 0.01 s
+LOG:  checkpoint starting: end-of-recovery immediate wait
+LOG:  checkpoint complete: wrote 11 buffers (0.1%) …
+LOG:  database system is ready to accept connections
+```
+
+Two words in there make people nervous: *interrupted* and *invalid*. Neither is bad news. This is Postgres repairing itself, in a hundredth of a second, and when it finished, both payments we had committed before the crash were in the table. A third row, from a transaction that never committed, was not.
+
+<Predict
+  question="Postgres said COMMIT for a payment, and a minute later the machine died. Where on disk was that payment at the moment of the crash?"
+  options={[
+    "In the table's data file: COMMIT means it was written there",
+    "Nowhere: it was only in memory, so recovery must have guessed",
+    "Only in the write-ahead log; the table's file didn't have it yet",
+    "In a backup Postgres takes at every COMMIT",
+  ]}
+  answer={2}
+>
+**Only in the log.** We checked both files right after COMMIT: the table's file had 0 copies of the row, the write-ahead log had 1. COMMIT waits for the log to reach the disk, and nothing else. The table's file catches up later, and after a crash Postgres rebuilds it from the log. That's what the `redo` lines above are.
+</Predict>
+
+## What's underneath
+
+### Postgres changes pages in memory
+
+As we saw [two posts ago](/posts/you-ran-select/), a table is a file of 8 KB <Term id="db-page">pages</Term>, and Postgres works on copies of those pages in memory, in <Term id="shared-buffers">shared buffers</Term>. An INSERT finds a page with room, puts the row in it, and marks the page **dirty**: changed in memory, not yet on disk. If the machine died right then, that change would be gone with the memory.
+
+So why not write the page to the table's file at every COMMIT? Three reasons:
+
+- **It's a lot of writing for a little change.** The page is 8 KB; the new row is a few dozen bytes.
+- **The writes are all over the disk.** One transaction can change pages in the table and in every one of its indexes, each in a different file.
+- **A page can be half-written.** If the power goes while an 8 KB page is being written, the page on disk is part old, part new: neither version, just damage.
+
+### So it writes a log first
+
+Before it changes any page, Postgres adds a short record describing the change to the end of the <Term id="wal">write-ahead log</Term> (WAL): a series of 16 MB files in the `pg_wal` folder. Adding to the end of one file, in order, is the cheapest kind of write a disk can do. Here is the log for our second payment, read with `pg_waldump`, a tool that comes with Postgres:
+
+```text title="pg_waldump, the records of one INSERT and its COMMIT (real output)"
+rmgr: Heap        len (rec/tot):     94/    94, tx:     286725, lsn: 0/275D7BA8, prev 0/275D7B80, desc: INSERT off: 2, flags: 0x00, blkref #0: rel 1663/16384/24629 blk 0
+rmgr: Btree       len (rec/tot):     64/    64, tx:     286725, lsn: 0/275D7C08, prev 0/275D7BA8, desc: INSERT_LEAF off: 2, blkref #0: rel 1663/16384/24637 blk 1
+rmgr: Transaction len (rec/tot):     34/    34, tx:     286725, lsn: 0/275D7C48, prev 0/275D7C08, desc: COMMIT 2026-12-07 02:39:58.013053 UTC
+```
+
+How to read it:
+
+- `rmgr` is the part of Postgres that wrote the record: `Heap` is the table, `Btree` the primary key index, `Transaction` the commit.
+- `tx: 286725` is the transaction's ID. Both changes and the COMMIT belong to it.
+- `lsn` is the record's position in the log, its <Term id="lsn">log sequence number</Term>. It only ever grows.
+- `blkref` names the file and page the change is for. `rel 1663/16384/24629 blk 0` is page 0 of `base/16384/24629`: our table's file.
+- The 94-byte `Heap` record carries the row itself. With the index entry and the COMMIT, one payment cost 200 bytes of log.
+
+### COMMIT waits for the log, and only the log
+
+At COMMIT, Postgres writes the log up to and including the commit record, then calls <Term id="fsync">fsync</Term>, which means "don't come back until this is really on the disk". When that returns, your app gets `COMMIT`. The table's page is still dirty in memory. We looked inside the files themselves:
+
+```text title="right after COMMIT (real output)"
+$ grep -a -c MARKER-second base/16384/24629
+0
+$ grep -a -c MARKER-second pg_wal/000000010000000000000027
+1
+```
+
+The table's file was still 8,192 bytes, a single page, without the new row. The payment was on disk in exactly one place: the log. That's enough, because the log says exactly how to make the change again.
+
+The rule that makes this safe is in the name: write-*ahead*. A changed page may be written to the table's file only after the log records for that change are on disk. The log is always ahead of the data files, never behind them.
+
+### Checkpoints: the data files catch up
+
+The dirty pages get written later, in the background, mostly at a <Term id="checkpoint">checkpoint</Term>: every 5 minutes by default (`checkpoint_timeout`), or sooner when a lot of log piles up (`max_wal_size`, 1 GB here). We forced one:
+
+```text title="CHECKPOINT, then the table's file again (real output, shortened)"
+$ psql -c "CHECKPOINT"
+LOG:  checkpoint starting: immediate force wait
+LOG:  checkpoint complete: wrote 11 buffers (0.1%), wrote 1 SLRU buffers; … distance=26 kB …
+$ grep -a -c MARKER-second base/16384/24629
+1
+```
+
+After a checkpoint, everything the log says before that point is also in the data files. So a crash only ever has to replay the log written since the last checkpoint, and older log files get reused.
+
+Step through it below: where the row is at each moment, what a crash leaves on disk, and what happens when commits stop waiting for the disk.
+
+<WalStack />
+
+### Pull the plug
+
+Then the real test, in a separate run with no checkpoint after the inserts. Both payments were committed, their page still dirty in memory. A third transaction inserted a row and sat there without committing. Then `docker kill`: every Postgres process stopped at once, with no chance to save anything. We read the files while Postgres was down:
+
+```text title="the files, read while Postgres was down (real output)"
+table file: second=0 never-committed=0
+wal: second=1 never-committed=0
+```
+
+On start, Postgres sees it wasn't shut down properly. It finds the last checkpoint and **redoes** every change in the log from there: `redo starts at 0/21D42DA8`. It keeps reading records until there are no more. The scary-looking `invalid record length … got 0` is just it reaching the empty space after the last record: the normal end of the log, not damage. Then a checkpoint writes the rebuilt pages, and Postgres opens for connections. This is <Term id="crash-recovery">crash recovery</Term>.
+
+The committed payments came back. The uncommitted row didn't. In our run its log record never reached the disk. It can: another transaction's COMMIT pushes out all the log before it, including other transactions' unfinished work. Then recovery replays that record too, finds no COMMIT for its transaction, and treats the transaction as rolled back. Either way you get whole transactions or nothing, never half of one.
+
+How long recovery takes depends on how much log there is since the last checkpoint: 32 kB of log took 0.01 seconds to replay, and 26 MB took 0.71 seconds, after which the checkpoint wrote 1,308 pages.
+
+<Callout type="story" title="Think of it like this">
+A shop with a big stock book and a small notebook. Every sale is first written as one line at the end of the notebook, in ink: that's the log. The stock book, where every item has its own page, gets updated when there's a quiet moment: that's the checkpoint. A sale counts once its notebook line is finished and signed (COMMIT). If the cashier faints, the next one opens the stock book, sees when it was last brought up to date, and copies the notebook lines from there. Unsigned lines don't count. And if someone tears the notebook pages out to save paper, the stock book can't be fixed.
+</Callout>
+
+### Why the first change after a checkpoint is big
+
+Right after that CHECKPOINT, the first INSERT wrote 23,192 bytes of log. The second wrote 200. `pg_waldump --stats` shows where the difference went:
+
+| Record type (from `pg_waldump --stats`) | Count | Bytes |
+| --- | --- | --- |
+| `XLOG/FPI_FOR_HINT`: full-page images | 6 | 22,654 |
+| `Sequence/LOG`, `Btree/NEWROOT`, `Btree/INSERT_LEAF` | 3 | 253 |
+| `Heap/INSERT+INIT`: the row | 1 | 93 |
+| `Standby/RUNNING_XACTS`, `Transaction/COMMIT` | 2 | 84 |
+
+That's 23,084 bytes of records; the other 108 are padding between records and the log's own page headers.
+
+A <Term id="full-page-image">full-page image</Term> is a copy of a whole 8 KB page, put into the log. The first time any page changes after a checkpoint, Postgres logs the entire page, not just the change. It's the answer to the half-written page from earlier: if a crash leaves a page part old, part new, a small "insert at slot 2" record can't be replayed onto it, but a full copy can replace it.
+
+Here the six copies were pages of Postgres's own system tables (`pg_class`, `pg_attribute`, `pg_index` and others). It read them to plan the first INSERT into a brand-new table, and left small hints on them as it read. With data checksums on, which is the default [since Postgres 18](https://www.postgresql.org/docs/18/release-18.html), even such a hint counts as a change, so each of those pages got a full copy.
+
+This is also why making checkpoints very frequent, to shorten recovery, has a cost: every checkpoint starts the full-page copies over, and the log grows faster.
+
+### fsync is the slow part
+
+How long does "really on the disk" take? `pg_test_fsync`, which also comes with Postgres, measures it:
+
+```text title="pg_test_fsync, this laptop through Docker (real output, shortened)"
+Compare file sync methods using one 8kB write:
+        open_datasync                       256.549 ops/sec    3898 usecs/op
+        fdatasync                           227.491 ops/sec    4396 usecs/op
+        fsync                               121.836 ops/sec    8208 usecs/op
+
+Non-sync'ed 8kB writes:
+        write                            754452.762 ops/sec       1 usecs/op
+```
+
+Handing 8 KB to the operating system: about 1 microsecond. Waiting until it's on the disk with `fdatasync`, what Postgres uses on Linux by default: 4.4 milliseconds, more than three thousand times longer. Every normal COMMIT pays one of those waits. With 4 connections inserting payments, `pgbench` managed 452 commits per second, about two per flush: when transactions commit at the same moment, one flush covers them all.
+
+### synchronous_commit = off: faster, and it can forget
+
+There is a setting that skips the wait. With `synchronous_commit = off`, COMMIT returns as soon as the commit record is in memory, and a background process writes it to disk a moment later. [The docs](https://www.postgresql.org/docs/current/wal-async-commit.html) put the risk window at three times `wal_writer_delay`: 600 ms by default.
+
+We ran the same `pgbench` insert test both ways for 7 seconds, then killed Postgres in the middle of it, then counted the rows:
+
+| `synchronous_commit` | Commits per second | Each commit | Told COMMIT | Rows after recovery | Lost |
+| --- | --- | --- | --- | --- | --- |
+| `on`, the default | 452 | 8.8 ms | 4,279 | 4,282 | 0 |
+| `off` | 16,020 | 0.25 ms | 141,100 | 139,389 | 1,711 |
+
+Thirty-five times faster, and 1,711 payments that the app had been told were saved simply weren't there. The database itself was fine: what's lost is the last moments of commits, as whole transactions. Nothing is left half-done.
+
+One honest limit of this test: `docker kill` stopped the processes, not the machine. Anything Postgres had already handed to the operating system survived. A real power cut also loses what the operating system hadn't written yet, so `off` could lose more. With `on`, and a disk that really stores data when it says so, nothing confirmed is lost.
+
+Now look at the `on` row again: pgbench was told about 4,279 commits, and we found 4,282. Three transactions committed, but Postgres died before the "yes" got back to pgbench. To the app, those three inserts failed, and an app that simply retries them creates duplicates. A failed or timed-out write is not proof that nothing happened, and we'll come back to that properly when the series gets to distributed systems.
+
+`synchronous_commit` can be set for one transaction: `SET LOCAL synchronous_commit = off` inside a transaction that writes something you can afford to lose, such as a page-view counter or an activity log, while payments in the same database keep the default. `fsync = off` is a different thing entirely. It doesn't just lose the last moments: [the docs](https://www.postgresql.org/docs/current/runtime-config-wal.html) warn it "can result in unrecoverable data corruption in the event of a power failure or system crash".
+
+### The WAL is not a log you can clean up
+
+The disk is full. Someone finds a folder of 16 MB files with "log" in the name, and deletes them. We tried it on a throwaway Postgres: one payment before a checkpoint, one after it, a crash, then an empty `pg_wal`:
+
+```text title="starting Postgres after pg_wal was emptied (real output, shortened)"
+LOG:  database system was interrupted; last known up at 2026-12-07 02:45:44 UTC
+LOG:  invalid checkpoint record
+PANIC:  could not locate a valid checkpoint record at 0/17AEE30
+LOG:  startup process (PID 32) was terminated by signal 6: Aborted
+LOG:  shutting down due to startup process failure
+LOG:  database system is shut down
+```
+
+It won't start at all. The tool that forces it to start, `pg_resetwal`, warns you first, and with `-f` throws the log away for good:
+
+```text title="pg_resetwal, then the table (real output)"
+$ pg_resetwal /var/lib/postgresql/18/docker
+pg_resetwal: error: database server was not shut down cleanly
+pg_resetwal: detail: Resetting the write-ahead log might cause data to be lost.
+pg_resetwal: hint: If you want to proceed anyway, use -f to force reset.
+$ pg_resetwal -f /var/lib/postgresql/18/docker
+Write-ahead log reset
+
+SELECT * FROM payments ORDER BY id;
+ id | amount |         note
+----+--------+-----------------------
+  1 | 500.00 | before the checkpoint
+(1 row)
+```
+
+The payment committed after the last checkpoint is gone, with no error anywhere. On a busy database it's worse: pages half-updated, indexes that disagree with their tables. Postgres used to call this folder `pg_xlog`. Version 10 renamed it to `pg_wal` because, in [the release notes'](https://www.postgresql.org/docs/10/release-10.html) words, users "thought that these directories contained only inessential log files", deleted them, and lost data.
+
+## What breaks
+
+| What you see | What's really happening | Fix |
+| --- | --- | --- |
+| `database system was not properly shut down; automatic recovery in progress` | Postgres was killed (out-of-memory killer, `docker kill`, power loss) and is replaying its log | Nothing to fix in Postgres. Find out why it died: `docker inspect` for `OOMKilled`, the kernel log, your cloud's events |
+| `invalid record length at …: expected at least 24, got 0` during recovery | Recovery reached the end of the log | Nothing: it's normal |
+| Restarting after a crash is much slower than usual | Lots of log was written since the last checkpoint, and all of it must be replayed | Expected after heavy writes. More frequent checkpoints shorten it, at the cost of more log |
+| `PANIC: could not locate a valid checkpoint record` | WAL files are missing or damaged: deleted to free space, or lost with a disk or volume | Copy the whole data folder first, then restore from a backup. `pg_resetwal -f` is a last resort that drops committed data |
+| Commits the app was told about are missing after a crash | `synchronous_commit = off` somewhere: the config file, `ALTER DATABASE` or `ALTER ROLE … SET`, or the app's connection settings | `SHOW synchronous_commit;` as the app's user; check `pg_db_role_setting`. Keep it `on` for data you can't lose |
+| Writes stuck at a few hundred commits per second, with the CPU idle | Every COMMIT waits for a disk flush | Group many statements into one transaction, insert in batches, use a faster disk; async commit only for data you can lose |
+| A retried insert creates a duplicate after a crash or a timeout | The first attempt had committed; only its reply was lost | Make writes safe to repeat: a unique key the retry will hit, or an idempotency key |
+| `pg_wal` keeps growing until the disk fills | Something stops old log from being reused, usually a replica or backup that hasn't read it yet | Find what's holding it (more on that with replicas, later this week). Never delete files by hand |
+
+## Field notes: is my data really safe?
+
+<Steps>
+<Step title="Check the three settings, and who overrides them">
+`SHOW fsync; SHOW synchronous_commit; SHOW full_page_writes;` should all say `on`. Run it connected as your app's user, to your app's database: `synchronous_commit` can be set per database, per role, per session and per transaction, so the config file isn't the whole story. `SELECT * FROM pg_db_role_setting;` lists the per-database and per-role overrides.
+</Step>
+<Step title="See how often checkpoints happen, and why">
+`SELECT num_timed, num_requested FROM pg_stat_checkpointer;` Timed checkpoints come from `checkpoint_timeout`. Many requested ones mean the log fills `max_wal_size` before the timer runs out: each one restarts the full-page copies, and the log grows even faster. Every checkpoint is also in the server log, with what it wrote.
+</Step>
+<Step title="Measure how fast your disk can flush">
+Run `pg_test_fsync` on the same disk as your data. It tells you roughly how many synchronous commits per second one connection can get. If it reports far more flushes per second than the disk should manage, check whether it has a write cache that would lose data in a power cut: [the docs](https://www.postgresql.org/docs/current/wal-reliability.html) note that many drives do.
+</Step>
+<Step title="Read the log after every crash">
+`redo starts at` and `redo done at … elapsed` tell you how much was replayed and how long it took. If you see `PANIC` instead of `ready to accept connections`, stop. Copy the whole data folder before anyone runs `pg_resetwal` or deletes anything.
+</Step>
+<Step title="Look inside the log when it grows too fast">
+`pg_waldump --stats=record` on a WAL file shows what's filling it. Many `FPI` records point at frequent checkpoints; many index records point at write-heavy indexes. To measure how fast you write log, run `SELECT pg_current_wal_lsn();` twice, a minute apart, and pass both to `pg_wal_lsn_diff()`.
+</Step>
+</Steps>
+
+## What developers often get wrong
+
+**"COMMIT means the row is in the table's file."** It means the log is on disk. The table's file can be minutes behind, and that's by design.
+
+**"A crash can leave half a transaction in the database."** Recovery replays whole committed transactions. Anything without a COMMIT record counts as rolled back.
+
+**"Postgres needs a clean shutdown to keep its data."** Being killed is routine for it. What it can't survive is losing its log.
+
+**"`pg_wal` is just log files. Safe to delete when the disk is full."** It's the only copy of recent committed changes. Deleting it stopped our database from starting, and the forced fix lost a payment.
+
+**"`synchronous_commit = off` can corrupt the database."** It can lose the last moments of commits, whole ones. `fsync = off` is the setting that can corrupt it.
+
+**"The insert timed out, so it didn't happen."** Three of ours committed without the app ever hearing about it.
+
+**"`invalid record length` during recovery means corruption."** That line marks the end of the log.
+
+## Summary
+
+<FiveQuestions
+  problem="Keeping every committed change through a crash or a power cut, without writing whole pages to scattered places on the disk at every COMMIT."
+  sees="Fast COMMITs and a table file that lags behind. After a crash: 'not properly shut down; automatic recovery in progress', redo lines, then 'ready to accept connections', with every committed row back."
+  underneath="Changes go to pages in memory and, first, as small records added to the end of the write-ahead log. COMMIT waits for an fsync of the log, nothing else. Checkpoints write the dirty pages to the data files later. After a crash, Postgres replays the log from the last checkpoint, and transactions with no COMMIT record count as rolled back. The first change to a page after a checkpoint logs the whole page, so half-written pages can be repaired."
+  breaks="synchronous_commit = off loses confirmed commits; fsync = off can corrupt everything; a deleted pg_wal stops Postgres from starting, and pg_resetwal drops committed data; the disk's flush speed caps commits per second; retries after a lost reply create duplicates; restarts after heavy writes take longer."
+  misconception="That COMMIT puts the row in the table's file, that a crash can leave half a transaction, that pg_wal is disposable, that synchronous_commit = off corrupts data, and that a write that timed out didn't happen."
+/>
+
+## Test yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Right after COMMIT, where on disk was our second payment?",
+      options: ["In the table's file and the log", "Only in the table's file", "Only in the write-ahead log", "Nowhere yet"],
+      answer: 2,
+      why: "grep found 0 copies in the table's file and 1 in the WAL file. The table's file got it at the next checkpoint.",
+    },
+    {
+      q: "What does COMMIT wait for?",
+      options: ["Every changed page to be written to the data files", "The log, up to the commit record, to be flushed to disk", "The next checkpoint", "A backup"],
+      answer: 1,
+      why: "One fsync of the log. Dirty pages are written later, mostly by checkpoints.",
+    },
+    {
+      q: "During recovery the log says 'invalid record length at 0/21D4ACB0: expected at least 24, got 0'. What does it mean?",
+      options: ["The WAL is corrupt", "Recovery reached the end of the log: the normal stopping point", "A transaction was lost", "The disk is full"],
+      answer: 1,
+      why: "Recovery reads records until there are none left. The next line was 'redo done', and every committed row was back.",
+    },
+    {
+      q: "A transaction inserted a row and hadn't committed when Postgres was killed. What happens to the row after recovery?",
+      options: ["It's there, because the INSERT ran", "It's gone: with no COMMIT record, the transaction counts as rolled back", "Recovery asks the app what to do", "Postgres refuses to start until someone decides"],
+      answer: 1,
+      why: "In our run its record never reached the disk; even when one does, recovery treats a transaction without a COMMIT as rolled back.",
+    },
+    {
+      q: "Why did the first INSERT after a checkpoint write 23,192 bytes of log, and the next one 200?",
+      options: ["The first INSERT was bigger", "The first change to each page after a checkpoint logs the whole page", "The log compresses over time", "The first INSERT created the WAL file"],
+      answer: 1,
+      why: "Six full-page images made up 22,654 bytes. They let recovery repair a page a crash left half-written.",
+    },
+    {
+      q: "With synchronous_commit = off, pgbench was told 141,100 inserts had committed. How many rows were there after the crash?",
+      options: ["141,100: committed is committed", "139,389", "0: the table was corrupted", "141,100 plus a few extra"],
+      answer: 1,
+      why: "1,711 commits were still in memory when Postgres died. The database was consistent; those payments were just gone.",
+    },
+    {
+      q: "Someone emptied pg_wal to free disk space, and later Postgres crashed. What happens at the next start?",
+      options: ["It recreates the log and starts normally", "PANIC: could not locate a valid checkpoint record, and it won't start", "It starts read-only", "Nothing: the log only matters for replicas"],
+      answer: 1,
+      why: "pg_resetwal -f forced it to start, and the payment committed after the last checkpoint was silently gone.",
+    },
+    {
+      q: "With synchronous_commit = on, pgbench was told 4,279 inserts had committed, and 4,282 rows survived. Where did the extra 3 come from?",
+      options: ["Recovery duplicated them", "They committed, but Postgres died before the reply reached pgbench", "pgbench counts wrong", "They were uncommitted rows that recovery kept"],
+      answer: 1,
+      why: "To the app they looked like failures. Retrying them blindly would have created duplicates.",
+    },
+  ]}
+/>
+
+## Interview questions you should be able to answer
+
+<Interview>
+<Question q="What is the write-ahead log, and why does Postgres use it?">
+It's an append-only record of every change, written before the change is applied to the data files. Writing small records to the end of one file is far cheaper than writing whole pages to scattered places, so COMMIT only has to flush the log to make a transaction durable. The data files are updated later, and after a crash the log is replayed to bring them up to date. The same log feeds replicas and point-in-time recovery.
+</Question>
+<Question q="What happens when Postgres starts after a crash?">
+It sees from its control file that it wasn't shut down cleanly, finds the last checkpoint, and replays every WAL record from that point to the end of the log, applying each change to its page. Transactions with a commit record are restored; those without one count as aborted. It then runs an end-of-recovery checkpoint to write the rebuilt pages and starts accepting connections. Replay time depends on how much WAL was written since the last checkpoint.
+</Question>
+<Question q="What does synchronous_commit control, and when would you turn it off?">
+Whether COMMIT waits for its WAL to be flushed to disk before reporting success. With it off, COMMIT returns immediately and the WAL writer flushes shortly after, so a crash can lose the last few hundred milliseconds of commits that clients were told succeeded, but never corrupts the database. It can be set per transaction, so it suits data you can afford to lose, like counters or activity logs, while critical writes keep the default. It's not the same as fsync = off, which risks corruption.
+</Question>
+<Question q="What is a checkpoint, and what's the trade-off in how often they happen?">
+A checkpoint writes every dirty page in memory to the data files and records a point in the WAL from which recovery would start. Frequent checkpoints mean less WAL to replay after a crash, so faster recovery, but more write I/O and more full-page images, which make the WAL grow faster. Infrequent ones do the reverse. checkpoint_timeout and max_wal_size control it, and pg_stat_checkpointer shows whether checkpoints are triggered by time or by WAL volume.
+</Question>
+<Question q="What are full-page writes, and what problem do they solve?">
+The first time a page is modified after a checkpoint, Postgres writes an image of the whole page to the WAL. If a crash interrupts the write of an 8 KB page, the page on disk can be torn, part old and part new, and an incremental WAL record can't be applied to it. The full image lets recovery restore the page completely before replaying later changes. The cost is extra WAL right after each checkpoint.
+</Question>
+<Question q="Your app's INSERT timed out while the database was restarting. Did the insert happen?">
+You can't tell from the error. The transaction may have committed with the reply lost, or never reached COMMIT. In our crash test three inserts committed that the client counted as failures. So writes should be safe to retry: check for the row before retrying, use a unique constraint the retry will hit, or send an idempotency key that the server records with the write.
+</Question>
+</Interview>
+
+## What's next
+
+So far every write came from one client at a time. Tomorrow, two requests change the same row at the same moment: **Two Requests Updated the Same Row. Which One Won?** Transactions, what ACID really promises, and how a balance update can lose money without a single error.
+
+### Sources and further reading
+
+- PostgreSQL docs: [Write-Ahead Logging (WAL)](https://www.postgresql.org/docs/current/wal-intro.html), [WAL Configuration](https://www.postgresql.org/docs/current/wal-configuration.html), [Asynchronous Commit](https://www.postgresql.org/docs/current/wal-async-commit.html) and [Reliability](https://www.postgresql.org/docs/current/wal-reliability.html), on disks that don't store what they say they stored
+- PostgreSQL docs: [WAL settings](https://www.postgresql.org/docs/current/runtime-config-wal.html): `fsync`, `synchronous_commit`, `full_page_writes`, `checkpoint_timeout`, `max_wal_size`
+- PostgreSQL docs: [pg_waldump](https://www.postgresql.org/docs/current/pgwaldump.html), [pg_test_fsync](https://www.postgresql.org/docs/current/pgtestfsync.html), [pg_resetwal](https://www.postgresql.org/docs/current/app-pgresetwal.html) and [pgbench](https://www.postgresql.org/docs/current/pgbench.html), the tools behind every number here
+- PostgreSQL docs: [pg_stat_checkpointer](https://www.postgresql.org/docs/current/monitoring-stats.html), and [pg_buffercache](https://www.postgresql.org/docs/current/pgbuffercache.html), which showed the page was dirty
+- PostgreSQL [10 release notes](https://www.postgresql.org/docs/10/release-10.html), on renaming `pg_xlog` to `pg_wal`, and [18 release notes](https://www.postgresql.org/docs/18/release-18.html), on data checksums by default
