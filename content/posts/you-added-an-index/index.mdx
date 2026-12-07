@@ -1,0 +1,315 @@
+---
+title: "You Added an Index. Why Is the Query Still Slow?"
+subtitle: "An index took our query from 7,470 pages to 20. Then the same index was ignored for a decimal point, an index on created_at made a query ten times slower, and page 45,001 of a list took 1.6 seconds. We read the B-tree page by page to see why."
+date: 2026-12-07
+series: 4
+roadmap: [62, 63, 64, 79]
+tags: [databases, postgres, indexes, performance, debugging]
+author: adarshdebata
+thumb: btree
+summary: "A B-tree index is a short, wide tree of sorted pages. Our primary key over a million orders had three levels, so finding one order read 4 pages instead of 7,470, and an index on customer_id took yesterday's query from 90 ms to 0.15 ms. But the planner walks past an index when the column is wrapped in a function, compared with a value of another type, matched with LIKE under the wrong collation, or when most rows match anyway. Indexes cost every write: five of them made inserts 3.8 times slower and wrote five times more WAL. The wrong index can make a query slower, and OFFSET walks every row it skips, which keyset pagination avoids."
+---
+
+**You use it every day. But do you actually know what happens underneath?** [Yesterday](/posts/you-ran-select/) Postgres read every one of 7,470 pages to find one customer's 17 orders, because nothing told it where they were. The fix everyone knows is to add an index. It works, until it doesn't.
+
+## What you see
+
+You add the index, ship it, and the orders page is fast again. A week later a teammate's report on the same table is slow, and `EXPLAIN` says Postgres read the whole table. The index is right there:
+
+```text title="\d orders (real output, shortened)"
+Indexes:
+    "orders_pkey" PRIMARY KEY, btree (id)
+    "orders_customer_id_idx" btree (customer_id)
+```
+
+```text title="the report's query (real output, shortened)"
+EXPLAIN ANALYZE SELECT id FROM orders WHERE customer_id = 4242.0;
+
+Gather  (cost=1000.00..15220.00 rows=5000 width=8) (actual time=90.168..326.421 rows=17.00 loops=1)
+  ->  Parallel Seq Scan on orders  (actual … rows=5.67 loops=3)
+        Filter: ((customer_id)::numeric = 4242.0)
+        Rows Removed by Filter: 333328
+Execution Time: 326.489 ms
+```
+
+<Predict
+  question="The index on customer_id exists and works for your own query. Why did Postgres read the whole table for this one?"
+  options={[
+    "The index is broken and needs a REINDEX",
+    "4242.0 is a decimal, so Postgres turns every customer_id into a decimal to compare, and the index is sorted by integers",
+    "The index is still being built",
+    "Postgres only uses an index for the first query of a connection",
+  ]}
+  answer={1}
+>
+**The type.** Look at the `Filter` line: `(customer_id)::numeric = 4242.0`. To compare an integer column with a decimal value, Postgres converts the column, every row of it, and the index holds integers, not converted values. With `4242` or `'4242'` the same index answered in 0.26 ms. Reports, ORMs and drivers that send numbers as decimals do this all the time.
+</Predict>
+
+To see why a decimal point can cost a full scan, you need to see what an index actually is.
+
+## What's underneath
+
+### Why a database needs an index at all
+
+A table is a pile of 8 KB pages with rows in no useful order. Asking for "customer 4242's orders" means checking every row, which is fine for a thousand rows and slow for a million.
+
+An <Term id="db-index">index</Term> is a second, separate structure: the values of one column (or a few), kept **sorted**, each with the address of its row. Sorted is the whole trick. In a sorted list you never have to look at everything: you jump to the right place, and everything that matches is next to each other.
+
+### A B-tree, page by page
+
+Postgres's default index is a <Term id="b-tree">B-tree</Term>, and it's built from the same 8 KB pages as the table. We opened our primary key with the `pageinspect` extension:
+
+| Level | Pages | Each page holds |
+| --- | --- | --- |
+| Root | 1 (page 412) | 10 entries: "ids from 730,171 → page 2128", and so on |
+| Internal | 10 | about 286 entries, each pointing to a leaf |
+| Leaf | 2,733 | up to 367 ids in order, each with its row's address in the table |
+
+Three levels for a million rows. To find one id, Postgres reads one page per level, then the row's page in the table: **four pages**, whatever the id. Each level multiplies the reach by a few hundred, which is why B-trees stay so short: with pages this full, three levels can hold about 30 million keys, and four levels, billions.
+
+The leaves are also linked to their neighbours, left and right. Once Postgres has found where a range starts, it can walk along the leaves in order without going back up the tree. That's how an index answers `BETWEEN`, `>`, and `ORDER BY … LIMIT` without sorting anything.
+
+Press **Next** to follow a real lookup down the tree, then try the other scenarios:
+
+<IndexStack />
+
+### Three ways to use one index
+
+You'll see three names in plans, and they're the same index used three ways:
+
+- An <Term id="index-scan">index scan</Term> walks the index and fetches each row from the table as it goes. Good for a handful of rows, or rows needed in index order.
+- A <Term id="bitmap-scan">bitmap scan</Term> first collects every matching address, sorts them by page, then reads each table page once. Postgres used it for customer 4242, whose 17 orders were on 17 different pages.
+- An <Term id="index-only-scan">index-only scan</Term> never visits the table, because the index already holds every column the query needs. `SELECT count(*) FROM orders WHERE customer_id = 4242` was answered from an index on `(customer_id, created_at)` alone: `Heap Fetches: 0`, 0.36 ms.
+
+### When Postgres walks past your index
+
+The planner doesn't use an index because it exists. It uses one when it can, and when it's cheaper. All four of these were real, on tables that had a matching index:
+
+**A function on the column.** `WHERE lower(email) = 'user4242@example.com'` read all 50,000 customers. The index is sorted by `email`, and nothing in it is sorted by `lower(email)`. Index the expression itself, `CREATE INDEX ON customers (lower(email))`, then run `ANALYZE` so the planner has statistics for it.
+
+**A value of the wrong type.** The decimal above. The fix is in your code: send the type the column has.
+
+**LIKE, and your database's sort order.** Our database sorts text by English rules (`en_US.utf8`), and a plain index sorted that way can't answer `LIKE 'user4242%'`. An index built with `text_pattern_ops` can:
+
+```text title="LIKE 'user4242%' with a text_pattern_ops index (real output, shortened)"
+Index Scan using customers_email_pattern_idx on customers
+  Index Cond: ((email ~>=~ 'user4242'::text) AND (email ~<~ 'user4243'::text))
+```
+
+Look at what the index really does: it turns the prefix into a range, "from `user4242` up to `user4243`". A `%` at the start, `LIKE '%@example.com'`, has no range, and no B-tree can help with it.
+
+**A value most rows have.** Nine in ten orders are `paid`. Fetching 900,000 rows through an index means jumping to a table page for nearly every one, which is slower than reading the table front to back. We forced Postgres to use the index anyway: 666 ms, against 288 ms for the scan it chose. An index helps with **selective** conditions, ones that match few rows. That's what <Term id="selectivity">selectivity</Term> means.
+
+One more rule: a <Term id="composite-index">composite index</Term> on `(customer_id, created_at)` is sorted by `customer_id` first, like a phone book sorted by surname, then first name. It helps "this customer, by date". On its own, "by date, any customer" can't use it well, just as a phone book can't find everyone called Asha. (Postgres 18 can sometimes skip through a leading column that has only a few distinct values, but don't design around it.)
+
+### When an index makes things slower
+
+**Every write pays for every index.** We inserted the same 300,000 orders into three tables:
+
+| Indexes | Insert time | WAL written | Index size |
+| --- | --- | --- | --- |
+| None | 1.9 s | 26 MB | 0 |
+| Primary key | 2.7 s | 44 MB | 6.6 MB |
+| Primary key + 4 more | 7.2 s | 129 MB | 30 MB, bigger than the 18 MB table |
+
+Each row went into six structures instead of one, and every change to each of them was written to the log too (that log is [the next post](/posts/database-crashed-mid-write/)). An index nobody queries is pure cost.
+
+**The wrong index can be worse than none.** "Latest order of this customer" is a common query:
+
+```sql
+SELECT * FROM orders WHERE customer_id = 50001 ORDER BY created_at DESC LIMIT 1;
+```
+
+With only an index on `created_at`, the planner chose to walk it newest-first and stop at the first order from customer 50001. It expected one about every 47,000 rows. But customer 50001 had just signed up and had no orders:
+
+```text title="only created_at indexed, a customer with no orders (real output, shortened)"
+Limit  (actual time=1467.363..1467.384 rows=0.00 loops=1)
+  ->  Index Scan Backward using orders_created_at_idx on orders
+        Filter: (customer_id = 50001)
+        Rows Removed by Filter: 1000000
+Execution Time: 1468.190 ms
+```
+
+It walked all million entries, fetching every row. Without that index, the same query read the table and sorted: 151 ms. The `created_at` index made it ten times slower. An index that matches the whole query, `(customer_id, created_at)`, answered it in 1.1 ms.
+
+### Page 45,001: OFFSET walks, keyset jumps
+
+A list of orders, newest first, 20 per page, is usually written like this:
+
+```sql
+SELECT id, amount FROM orders ORDER BY id DESC LIMIT 20 OFFSET 900000;
+```
+
+`OFFSET` doesn't jump to row 900,000. Postgres walks the index from the start, fetches 900,020 rows and throws away the first 900,000. Page 1 took 1.8 ms; page 5,001 took 216 ms; page 45,001 took 1.6 seconds. The table doesn't even need to grow for this to hurt: a bot, or a curious user, asking for a deep page does it.
+
+<Term id="keyset-pagination">Keyset pagination</Term> remembers where the last page ended instead of counting:
+
+```sql
+SELECT id, amount FROM orders WHERE id < 100001 ORDER BY id DESC LIMIT 20;
+```
+
+Same 20 rows as `OFFSET 900000`, in **0.43 ms**: the index jumps straight to 100,000, like any lookup, and walks 20 entries.
+
+It also fixes a bug OFFSET has. We loaded page 1, then a new order arrived, then we loaded page 2:
+
+```text title="OFFSET while new rows arrive (real output, lined up)"
+page 1 (OFFSET 0):        1000000 999999 999998 999997 999996
+a new order arrives:      1000001
+page 2 (OFFSET 5):        999996 999995 999994 999993 999992
+page 2 (WHERE id < 999996): 999995 999994 999993 999992 999991
+```
+
+With OFFSET, order 999,996 appeared on both pages, because everything shifted down by one. With a keyset, it didn't. The trade-off: a keyset can't jump to "page 7,000" directly, it needs a sort key that's unique (add `id` as a tie-breaker: `ORDER BY created_at DESC, id DESC`), and it needs an index on that key. For feeds, infinite scroll and APIs that's the right trade almost every time.
+
+<Callout type="story" title="Think of it like this">
+A phone book. Finding "Debata, Adarsh" doesn't mean reading every name: you open near the D's, then near "De", then you're on the right page. That's a B-tree: three or four jumps, each one narrowing the range. Now ask the phone book for "everyone whose name ends in -ata": its order is no help at all, so you read every page. Ask for "everyone in the city" and you might as well read it cover to cover. And if a new name is printed before yours while you're counting "skip the first 900,000 names", you'll count one name twice.
+</Callout>
+
+## What breaks
+
+| What you see | What's really happening | Fix |
+| --- | --- | --- |
+| `Seq Scan` although an index exists | A function on the column, a value of another type, or `LIKE` under a collation the index can't serve | Index the expression, send the column's type, or build the index with `text_pattern_ops` |
+| `Filter: ((col)::numeric = …)` in the plan | The column is being converted to match the value | Pass an integer (or a string) from the app |
+| The planner ignores an index on a "status" column | Most rows match, so a full scan really is cheaper | Nothing; index the rare values with a partial index if you query those |
+| Inserts and updates got slower over months | Every index is updated on every write, and logged | Drop unused indexes: `pg_stat_user_indexes` with `idx_scan = 0` |
+| A "latest item" query is fast for most users, slow for a few | The planner walks a sort index looking for a match that is rare or missing | A composite index matching the filter and the sort |
+| Deep pages of a list time out | `OFFSET n` walks and discards `n` rows | Keyset pagination: `WHERE (created_at, id) < (…)` |
+| Items appear twice, or go missing, between pages | New rows shift every `OFFSET` | Keyset pagination |
+| `CREATE INDEX` froze writes in production | A plain `CREATE INDEX` blocks writes to the table until it finishes | `CREATE INDEX CONCURRENTLY` |
+
+## Field notes: is my index being used?
+
+<Steps>
+<Step title="Ask the plan, not your intuition">
+Run `EXPLAIN ANALYZE` on the real query, with the real parameter types. Look for `Index Scan`, `Bitmap Index Scan` or `Index Only Scan` on your index, and for an `Index Cond` line: a condition the index answered. A `Filter` line holds the conditions checked row by row after reading.
+</Step>
+<Step title="Check the types">
+A `::numeric`, `::text` or other cast on the column side of a condition means the index can't be used for it. Fix the value your code sends.
+</Step>
+<Step title="Find tables read in full, and indexes nobody uses">
+`pg_stat_user_tables` counts sequential scans and index scans per table; a big table with a high `seq_scan` is a candidate for an index. `pg_stat_user_indexes` counts uses per index; `idx_scan = 0` over weeks means an index you pay for on every write and never use.
+</Step>
+<Step title="Build indexes without blocking">
+`CREATE INDEX CONCURRENTLY` lets writes continue while it builds. It's slower and can't run inside a transaction, and if it fails it leaves an invalid index you have to drop and retry. Ours took 1.2 s on a million rows; on a big production table, minutes.
+</Step>
+<Step title="ANALYZE after an expression index">
+The planner has no statistics for a new expression until the next `ANALYZE`. Before it, our `lower(email)` lookup was estimated at 250 rows: the half-percent default.
+</Step>
+</Steps>
+
+## What developers often get wrong
+
+**"If there's an index, Postgres will use it."** It's a cost decision. Types, functions, collations and selectivity all decide whether the index is even usable, and whether it's cheaper.
+
+**"A Seq Scan is always bad."** For most of a table, or a small table, it's the fastest plan there is.
+
+**"More indexes make the database faster."** They make some reads faster and every write slower. Five indexes made our inserts 3.8 times slower.
+
+**"An index on (a, b) also helps queries on b."** Mostly not. It's sorted by `a` first.
+
+**"OFFSET skips rows cheaply."** It reads them and throws them away. Page 45,001 cost 900,020 rows.
+
+**"An index can only help."** Our `created_at` index made one query ten times slower than having no index at all.
+
+## Summary
+
+<FiveQuestions
+  problem="Finding a few rows among millions, and returning rows in order, without reading and sorting the whole table every time."
+  sees="Queries that got fast after CREATE INDEX; then a Seq Scan although the index exists, a Filter with a cast on the column, writes slowing down, a few users with slow 'latest item' pages, and deep list pages that time out."
+  underneath="A B-tree is a short tree of 8 KB pages with keys in sorted order and linked leaves: three levels for a million rows, so a lookup reads about four pages. The planner uses an index only when the condition matches how the index is sorted and when it estimates that to be cheaper. Every index is updated and logged on every write."
+  breaks="Functions on columns, mismatched types, LIKE under a non-C collation, low-selectivity conditions, composite indexes in the wrong column order, the wrong index chosen for ORDER BY with LIMIT, write amplification, and OFFSET pagination that walks every skipped row."
+  misconception="That an existing index will be used, that a Seq Scan is always bad, that more indexes mean a faster database, that (a, b) serves b, that OFFSET skips cheaply, and that an index can only help."
+/>
+
+## Test yourself
+
+<Quiz
+  questions={[
+    {
+      q: "How many pages did finding order 777,777 by its primary key read, out of 7,470 table pages?",
+      options: ["1", "4: the root, one internal page, one leaf, one table page", "367", "About 7,470 / 2"],
+      answer: 1,
+      why: "Root page 412 → internal page 2128 → leaf page 2135 → table page 5809. Buffers: shared hit=4.",
+    },
+    {
+      q: "Why does a B-tree stay only three or four levels deep, even for huge tables?",
+      options: ["It stores only some of the keys", "Each page holds hundreds of entries, so every level multiplies the reach by hundreds", "Postgres rebuilds it every night", "It's a binary tree"],
+      answer: 1,
+      why: "Our root had 10 entries, internal pages about 286 and leaves 367: three levels covered a million rows.",
+    },
+    {
+      q: "The plan shows Filter: ((customer_id)::numeric = 4242.0). What's the fix?",
+      options: ["REINDEX", "Send 4242 as an integer (or a string) instead of a decimal", "Add more memory", "VACUUM the table"],
+      answer: 1,
+      why: "The cast was on the column, so the integer index couldn't be used: 326 ms instead of 0.26 ms.",
+    },
+    {
+      q: "Why did Postgres read the whole table for WHERE status = 'paid' even with an index on status?",
+      options: ["A bug", "Nine in ten rows match, so jumping through the index for each one costs more than reading the table in order", "The index was invalid", "Statistics were missing"],
+      answer: 1,
+      why: "Forcing the index took 666 ms against 288 ms for the scan the planner chose.",
+    },
+    {
+      q: "Which index can answer LIKE 'user4242%' in a database with the en_US.utf8 collation?",
+      options: ["Any B-tree on email", "A B-tree on email built with text_pattern_ops", "None: LIKE never uses indexes", "An index on lower(email)"],
+      answer: 1,
+      why: "The plan turned the prefix into a range: email ~>=~ 'user4242' AND email ~<~ 'user4243'.",
+    },
+    {
+      q: "Inserting 300,000 rows took 1.9 s with no index. How long with a primary key plus four more indexes?",
+      options: ["About the same", "7.2 s, with five times more WAL", "1 s: indexes speed up writes", "30 s"],
+      answer: 1,
+      why: "Every row went into six structures, and every change was logged: 129 MB of WAL against 26 MB.",
+    },
+    {
+      q: "With only an index on created_at, why did 'latest order of customer 50001' take 1.5 seconds?",
+      options: ["The index was corrupt", "The planner walked the created_at index looking for that customer's first order, and the customer had none, so it walked all million entries", "created_at had no statistics", "Sorting took 1.5 seconds"],
+      answer: 1,
+      why: "Rows Removed by Filter: 1000000. With no index it took 151 ms; with (customer_id, created_at), 1.1 ms.",
+    },
+    {
+      q: "Why is LIMIT 20 OFFSET 900000 slow, and what replaces it?",
+      options: ["OFFSET is not indexed; add an index on OFFSET", "It walks and discards 900,000 rows; keyset pagination (WHERE id < last_seen_id) starts at the right place", "LIMIT is slow; use FETCH FIRST", "It's only slow the first time"],
+      answer: 1,
+      why: "1.6 s with OFFSET, 0.43 ms with a keyset, for the same 20 rows.",
+    },
+  ]}
+/>
+
+## Interview questions you should be able to answer
+
+<Interview>
+<Question q="How does a B-tree index find a row, and why is it fast?">
+It's a balanced tree of fixed-size pages with keys in sorted order. A lookup starts at the root, follows the entry whose range contains the key down through the internal pages to a leaf, finds the key and its row pointer, then fetches the row from the table. Because each page holds hundreds of entries, the tree is only three or four levels deep even for very large tables, so a lookup reads a handful of pages instead of all of them. Linked leaves make range scans and ordered reads cheap too.
+</Question>
+<Question q="Why might Postgres not use an index that exists on the column you're filtering?">
+The condition may not match how the index is sorted: a function or cast on the column, a value of a different type, LIKE with a leading wildcard or under a non-C collation without text_pattern_ops, or a composite index whose leading column isn't constrained. Or the index is usable but not cheaper: when a condition matches a large share of rows, a sequential scan beats random page fetches. Stale statistics can also mislead the cost estimate.
+</Question>
+<Question q="What's the difference between an index scan, a bitmap heap scan and an index-only scan?">
+An index scan walks the index and fetches each matching row as it goes, preserving index order. A bitmap scan gathers all matching row addresses first, sorts them by page and reads each table page once, which is better for many scattered rows but loses index order. An index-only scan answers from the index alone when it contains every needed column and the visibility map says the pages are all-visible, so it doesn't touch the table.
+</Question>
+<Question q="What do indexes cost?">
+Disk and memory, and work on every write: each INSERT, and each UPDATE that changes an indexed column, must update every index, and those changes are WAL-logged and replicated. Our five indexes made a 300,000-row insert 3.8 times slower and produced five times more WAL, and the indexes outgrew the table. Unused indexes are pure cost, and a misleading index can even slow reads by attracting a bad plan.
+</Question>
+<Question q="How would you design an index for 'the 20 most recent orders of a customer'?">
+A composite B-tree on (customer_id, created_at DESC), or (customer_id, created_at) which can also be read backwards. The equality column comes first and the sort column second, so the planner can jump to the customer and read their orders already in order, stopping after 20, without sorting. Adding id as a final column gives a unique ordering for keyset pagination.
+</Question>
+<Question q="Why is OFFSET pagination slow on deep pages, and what's the alternative?">
+OFFSET n makes the database produce and discard n rows before returning any, so the cost grows with the page number, and concurrent inserts or deletes shift rows between pages, causing duplicates and gaps. Keyset (cursor) pagination filters on the last seen sort key, such as WHERE (created_at, id) < ($1, $2) ORDER BY created_at DESC, id DESC LIMIT 20, which is an index lookup for every page. You lose random access to arbitrary page numbers.
+</Question>
+</Interview>
+
+## What's next
+
+So far we've only read. Tomorrow we write, and then pull the plug: **The Database Crashed Mid-Write. Why Is Your Data Still There?** What an INSERT really puts where, the log that's written before the data, and what Postgres does when it starts up after a crash.
+
+### Sources and further reading
+
+- PostgreSQL docs: [Indexes](https://www.postgresql.org/docs/current/indexes.html), including [multicolumn indexes](https://www.postgresql.org/docs/current/indexes-multicolumn.html), [indexes on expressions](https://www.postgresql.org/docs/current/indexes-expressional.html) and [operator classes](https://www.postgresql.org/docs/current/indexes-opclass.html) such as `text_pattern_ops`
+- PostgreSQL docs: [B-Tree Indexes](https://www.postgresql.org/docs/current/btree.html) and [Index-Only Scans](https://www.postgresql.org/docs/current/indexes-index-only-scans.html)
+- PostgreSQL docs: [pageinspect](https://www.postgresql.org/docs/current/pageinspect.html), the extension we used to read the tree
+- PostgreSQL docs: [CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html), including building indexes concurrently
+- PostgreSQL docs: [LIMIT and OFFSET](https://www.postgresql.org/docs/current/queries-limit.html), which notes that skipped rows still have to be computed
+- PostgreSQL 18 [release notes](https://www.postgresql.org/docs/18/release-18.html): skip scans for multicolumn B-tree indexes
+- PostgreSQL source: [the nbtree README](https://github.com/postgres/postgres/blob/master/src/backend/access/nbtree/README), on the Lehman and Yao design behind Postgres's B-tree
