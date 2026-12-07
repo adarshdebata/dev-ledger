@@ -221,6 +221,7 @@ export const weeks: Week[] = [
       {
         day: 5,
         title: "Your Query Is Stuck. Who Is It Waiting For?",
+        slug: "your-query-is-stuck",
         about:
           "Row locks, table locks and the queue in front of them: how one forgotten transaction or one ALTER TABLE can freeze every query, how to find who is blocking whom, and why Postgres cancels one side of a deadlock.",
       },

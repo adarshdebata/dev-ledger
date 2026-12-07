@@ -1,0 +1,317 @@
+---
+title: "Your Query Is Stuck. Who Is It Waiting For?"
+subtitle: "A one-row lookup by primary key took 2.57 seconds while the database sat almost idle. It was waiting in line behind an ALTER TABLE, which was waiting for a report someone had left open. We followed the chain, ended it three ways, and made Postgres break a deadlock."
+date: 2026-12-07
+series: 4
+roadmap: [69, 71]
+tags: [databases, postgres, locks, debugging, performance]
+author: adarshdebata
+thumb: deadlock
+summary: "Most queries that are slow while doing nothing are waiting for a lock. An UPDATE holds its row until its transaction ends, so one transaction left idle in transaction froze every update of that row. pg_stat_activity shows who is waiting, and pg_blocking_pids points to the next session in line, so you follow the chain to its root. Table locks queue in order: an instant ALTER TABLE waiting behind an open report made five primary-key lookups wait 2.57 seconds each. With lock_timeout the migration gave up after one second instead, and idle_in_transaction_session_timeout ended the forgotten session for us. Two transfers that locked two rows in opposite orders deadlocked; Postgres noticed after deadlock_timeout and cancelled one. Locking rows in a fixed order removed the deadlock."
+---
+
+**You use it every day. But do you actually know what happens underneath?** In [the last post](/posts/two-requests-same-row/), one request waited two seconds for another to release a row. That was the lock doing its job. This post is about the day the waiting spreads: requests piling up, timeouts in the app, and a database whose CPU is almost idle.
+
+## What you see
+
+During a deploy, the API starts timing out. The database's CPU is low. One query in the slow log makes no sense: a lookup by primary key, which `EXPLAIN` says takes a fraction of a millisecond, took 2.57 seconds. `pg_stat_activity` shows what every session is doing:
+
+```text title="pg_stat_activity during the deploy (real output, reformatted and shortened)"
+ pid | who       | state               | wait      | wait_event | blocked_by | query
+ 319 | report    | idle in transaction | Client    | ClientRead | {}         | SELECT count(*) FROM orders
+ 320 | migration | active              | Lock      | relation   | {319}      | ALTER TABLE orders ADD COLUMN note text
+ 321 | app1      | active              | Lock      | relation   | {320}      | SELECT id, amount FROM orders WHERE id = 42
+ 322 | app2      | active              | Lock      | relation   | {320}      | SELECT id, amount FROM orders WHERE id = 42
+ …     app3 to app5: the same
+```
+
+Nobody is working. Five sessions are waiting for a lock, held up by process 320, the deploy's migration. And the migration is waiting too.
+
+<Predict
+  question="Five lookups by primary key are blocked by the migration (pid 320). What is the migration itself waiting for?"
+  options={[
+    "The five lookups to finish",
+    "A report (pid 319) that read the orders table and left its transaction open",
+    "The disk",
+    "Autovacuum",
+  ]}
+  answer={1}
+>
+**The report.** It counted the orders and never ended its transaction, so it still holds a lock on the table. `ALTER TABLE` needs the table entirely to itself, so it waits for the report. And the lookups, which have no quarrel with the report at all, are stuck in line behind the ALTER. Three sessions, one chain, and the root is the only session that isn't waiting for anything: it's *idle*.
+</Predict>
+
+## What's underneath
+
+### Every query takes locks
+
+A lock is how Postgres keeps two sessions from doing things that can't happen at the same time. You never ask for most of them; every statement takes the ones it needs, and holds them until its transaction ends. There are two kinds that matter day to day:
+
+- **Row locks.** UPDATE, DELETE and `SELECT … FOR UPDATE` lock the rows they touch. Another session that wants to change the same row waits. Plain reads never wait for them.
+- **Table locks.** Every statement also locks each table it touches, in a *mode*. Modes conflict with some modes and not others.
+
+We ran each statement in a transaction and asked `pg_locks` what it held on the table:
+
+| Statement | Table lock it took | What it makes wait |
+| --- | --- | --- |
+| `SELECT` | AccessShareLock | Only the strongest mode, AccessExclusiveLock |
+| `SELECT … FOR UPDATE` | RowShareLock | Exclusive and AccessExclusive |
+| `INSERT`, `UPDATE`, `DELETE` | RowExclusiveLock | Share and stronger: a plain `CREATE INDEX`, for one |
+| `CREATE INDEX` | ShareLock | Every write to the table, until the index is built |
+| `CREATE INDEX CONCURRENTLY` | ShareUpdateExclusiveLock ([from the docs](https://www.postgresql.org/docs/current/explicit-locking.html)) | Neither reads nor writes |
+| `ALTER TABLE … ADD COLUMN` | AccessExclusiveLock | Everything, including plain SELECTs |
+| `TRUNCATE` | AccessExclusiveLock (and a ShareLock) | Everything |
+
+The `ADD COLUMN` row held even for `ADD COLUMN flag boolean NOT NULL DEFAULT false`, which Postgres finishes without rewriting the table. Fast doesn't mean lightly locked.
+
+### A forgotten transaction
+
+Here's the most common root of all. A request opens a transaction, updates account 1, and then doesn't commit: it's waiting for a slow call to another service, or an error path skipped the `ROLLBACK`. Two more requests want to update the same account:
+
+```text title="pg_stat_activity two seconds later (real output, reformatted)"
+ pid | who | state               | wait      | wait_event    | blocked_by | xact_secs
+ 314 | A   | idle in transaction | Client    | ClientRead    | {}         | 2.0
+ 315 | B   | active              | Lock      | transactionid | {314}      | 2.0
+ 316 | C   | active              | Lock      | tuple         | {315}      | 1.7
+```
+
+A is <Term id="idle-in-transaction">idle in transaction</Term>: its UPDATE finished in 8 ms, but its transaction is still open, so it still holds the row. B waits for A's whole transaction to end; that's what a `transactionid` wait is. And C? `pg_blocking_pids` names **B**, not A. B is first in the <Term id="lock-queue">queue</Term> for that row, so C waits for B. The function only tells you who's directly ahead; follow the chain until you reach a session whose `blocked_by` is empty. That's the root, and it's usually idle.
+
+One more trap: for an idle session, the `query` column shows the *last* statement it ran, not something it's running. A's showed its finished UPDATE.
+
+With `log_lock_waits` turned on, the server log says the same thing on its own, for any wait longer than a second:
+
+```text title="the server log, with log_lock_waits = on (real output, shortened)"
+LOG:  process 315 still waiting for ShareLock on transaction 288354 after 1000.131 ms
+DETAIL:  Process holding the lock: 314. Wait queue: 315.
+FATAL:  terminating connection due to administrator command
+LOG:  process 315 acquired ShareLock on transaction 288354 after 2063.066 ms
+```
+
+That `FATAL` is us ending the root with `SELECT pg_terminate_backend(314)`. A's connection was closed and its transaction rolled back; B's UPDATE went through after 2,073 ms and C's after 1,765 ms. A's app found out on its next query: node-postgres reported the connection gone.
+
+### Timeouts that end it for you
+
+You can't watch `pg_stat_activity` all day. Two settings end these situations automatically:
+
+```text title="idle_in_transaction_session_timeout = 2s, then lock_timeout = 1s (real output, shortened)"
+A2: SET idle_in_transaction_session_timeout = '2s'
+A2: BEGIN
+A2: UPDATE accounts SET balance = balance - 10 WHERE id = 1
+FATAL:  terminating connection due to idle-in-transaction timeout
+B: UPDATE accounts SET balance = balance - 20 WHERE id = 1   [UPDATE 1] 2002.5 ms
+
+B: SET lock_timeout = '1s'
+B: UPDATE accounts SET balance = balance - 20 WHERE id = 1
+ERROR:  canceling statement due to lock timeout   (SQLSTATE 55P03) after 1005.3 ms
+CONTEXT:  while updating tuple (0,7) in relation "accounts"
+```
+
+- `idle_in_transaction_session_timeout` ends a session that sits idle inside a transaction for too long. The holder dies; the waiters go on.
+- `lock_timeout` limits how long a statement waits for a lock. The waiter gives up; the holder keeps its lock.
+- `statement_timeout` limits a whole statement, waiting included, and `transaction_timeout` (Postgres 17 and later) a whole transaction.
+
+All of them can be set for one role, so the app's user gets strict limits and an admin's session doesn't: `ALTER ROLE app SET idle_in_transaction_session_timeout = '30s';`
+
+### The lock queue: how an ALTER TABLE freezes SELECTs
+
+Now the deploy from the start of this post. A report ran `SELECT count(*) FROM orders` in a transaction it never ended, so it held AccessShareLock on `orders`, the lightest mode there is. The migration's `ALTER TABLE orders ADD COLUMN note text` needs AccessExclusiveLock, which conflicts with everything, so it waited. Then the app's lookups arrived:
+
+```text title="pg_locks on the orders table (real output, reformatted)"
+ who         | mode                | granted
+ report      | AccessShareLock     | t
+ app1 … app5 | AccessShareLock     | f
+ migration   | AccessExclusiveLock | f
+```
+
+The lookups asked for the same mode the report already held. They don't conflict with the report at all, only with the ALTER waiting ahead of them, and Postgres doesn't let new requests jump the queue. So five lookups by primary key waited for a report to finish:
+
+- the ALTER took 3,072 ms, nearly all of it waiting
+- each lookup took about 2,570 ms
+- dropping those columns afterwards, with nobody in the way, took 14 ms
+
+At hundreds of requests a second, every one of them would have joined that line. The fix is to make the migration give up instead of waiting:
+
+```text title="the same migration with lock_timeout (real output, shortened)"
+migration: SET lock_timeout = '1s'
+migration: ALTER TABLE orders ADD COLUMN note2 text
+ERROR:  canceling statement due to lock timeout   (SQLSTATE 55P03) after 1004.3 ms
+app1: SELECT id, amount FROM orders WHERE id = 42   [SELECT 1] 704.2 ms
+```
+
+The migration failed after one second, the lookups behind it went through, and a deploy script can simply try the migration again a few seconds later. Before running it at all, check `pg_stat_activity` for long-running or idle transactions: they're what the migration will queue behind.
+
+<LocksFlow />
+
+### Deadlock: two sessions waiting for each other
+
+Two transfers run at the same time. The first moves 100 from account 1 to account 2; the second moves 50 from account 2 to account 1. Each updates its source account first, so the first holds account 1 and the second holds account 2. Then each asks for the other's:
+
+```text title="the first session's error, and the server log (real output, shortened)"
+ERROR:  deadlock detected   (SQLSTATE 40P01) after 1003.6 ms
+DETAIL:  Process 330 waits for ShareLock on transaction 288366; blocked by process 331.
+Process 331 waits for ShareLock on transaction 288365; blocked by process 330.
+HINT:  See server log for query details.
+CONTEXT:  while updating tuple (0,2) in relation "accounts"
+
+# in the server log:
+	Process 330: UPDATE accounts SET balance = balance + 100 WHERE id = 2
+	Process 331: UPDATE accounts SET balance = balance + 50 WHERE id = 1
+```
+
+Neither session could ever move, so no timeout of theirs would help. Postgres looks for these cycles itself, but checking is expensive, so a waiting session only checks after waiting `deadlock_timeout`, one second by default: the error came after 1,003.6 ms. It then cancelled one of the two transactions; [the docs](https://www.postgresql.org/docs/current/explicit-locking.html) warn that exactly which one "is difficult to predict and should not be relied upon". The second transfer finished, the first was rolled back: its COMMIT answered ROLLBACK, and the balances showed only the second transfer. The app has to retry the first one.
+
+The fix is to make the cycle impossible: every transaction locks the rows it needs in the same order. We changed both transfers to start with `SELECT id FROM accounts WHERE id IN (1, 2) ORDER BY id FOR UPDATE`. The second one then waited at account 1 for 515 ms instead of grabbing account 2, and both transfers went through: 950 and 550.
+
+<Callout type="story" title="Think of it like this">
+A single-lane bridge. A car stops in the middle while its driver takes a phone call: the idle transaction. A wide truck that needs the whole bridge, the ALTER TABLE, waits at the entrance. Every car that arrives after the truck queues behind it, even though they'd squeeze past the parked car. Nobody is moving and the road is full. A deadlock is two cars meeting nose to nose in the middle: one of them has to reverse, and Postgres decides which.
+</Callout>
+
+## What breaks
+
+| What you see | What's really happening | Fix |
+| --- | --- | --- |
+| Queries that are fast in `EXPLAIN` take seconds, while the CPU is idle | They're waiting for a lock: `wait_event_type = 'Lock'` | Follow `pg_blocking_pids` to the root of the chain |
+| Every update of one row hangs | A transaction holding that row is idle in transaction | End it with `pg_terminate_backend`; fix the code path; set `idle_in_transaction_session_timeout` |
+| All queries on one table hang during a deploy | A migration's `ALTER TABLE` waits for its lock, and everything queues behind it | `SET lock_timeout` in migrations and retry; check for long transactions first |
+| Writes to a table hang while an index is built | A plain `CREATE INDEX` holds a ShareLock, which blocks writes | `CREATE INDEX CONCURRENTLY` |
+| `ERROR: deadlock detected` (40P01) | Two transactions lock the same rows in opposite orders | Lock rows in a fixed order; retry on 40P01 |
+| `canceling statement due to lock timeout` (55P03) | `lock_timeout` ran out while waiting | Retry later; find out what held the lock |
+| `terminating connection due to idle-in-transaction timeout` | The app left a transaction open and idle too long | Find the slow call inside the transaction, or the missing COMMIT/ROLLBACK |
+| Many `idle in transaction` sessions, and more every hour | Error paths that never roll back | Always `ROLLBACK` before releasing a connection; the next post covers pools |
+
+## Field notes: the query is stuck, now what?
+
+<Steps>
+<Step title="Waiting or working?">
+`SELECT pid, state, wait_event_type, wait_event, query FROM pg_stat_activity WHERE state <> 'idle';` A `Lock` wait means another session is in the way. `IO` means the disk. `idle in transaction` means the app is holding a transaction open between statements.
+</Step>
+<Step title="Walk the chain to the root">
+Add `pg_blocking_pids(pid) AS blocked_by`. Each waiting session names only who's directly ahead of it, so keep following until you reach a session that isn't blocked by anyone.
+</Step>
+<Step title="Find out what the root is doing">
+Look at its `state`, how long ago its transaction started (`now() - xact_start`) and its `application_name`. For an idle session, `query` is the last statement it ran, which usually points to the code that opened the transaction.
+</Step>
+<Step title="End it, knowing what that means">
+`SELECT pg_terminate_backend(pid);` closes the connection and rolls back its transaction. Everything it did since `BEGIN` is undone, and its app sees a dropped connection.
+</Step>
+<Step title="Make the log tell you next time">
+Turn on `log_lock_waits`: any wait longer than `deadlock_timeout` is logged with the process holding the lock. Deadlocks are always logged, with both queries.
+</Step>
+<Step title="Set guard rails">
+For the app's role: `idle_in_transaction_session_timeout` and `statement_timeout`. For migrations: `lock_timeout` of a few seconds, and a retry. In code: no network calls inside a transaction, and rows locked in a fixed order.
+</Step>
+</Steps>
+
+## What developers often get wrong
+
+**"A slow query is doing a lot of work."** Ours did nothing for 2.57 seconds. It was waiting.
+
+**"SELECTs never block."** They take a lock too. Behind a waiting `ALTER TABLE`, they wait.
+
+**"Adding a nullable column is instant, so it's safe."** The change is instant. Getting the lock isn't, and everything queues behind it while it waits.
+
+**"`pg_blocking_pids` shows the culprit."** It shows who's directly ahead. Our third session was "blocked by" another victim.
+
+**"Idle connections are harmless."** Idle is harmless. Idle *in transaction* holds every lock its transaction took.
+
+**"Postgres resolves deadlocks immediately."** It waits `deadlock_timeout` before even checking, then cancels a transaction you have to retry.
+
+## Summary
+
+<FiveQuestions
+  problem="Stopping sessions from changing the same data, or a table's structure, in ways that can't happen at the same time, while letting everything else run in parallel."
+  sees="Queries that are instant in EXPLAIN but take seconds, with the CPU idle; wait_event_type = 'Lock' in pg_stat_activity; 'idle in transaction' sessions; deploys that freeze a table; 'deadlock detected' and 'lock timeout' errors."
+  underneath="Every statement takes locks and holds them until its transaction ends: row locks for changed rows, and a table lock in a mode that conflicts with some modes and not others. Waiting requests queue in order, so a strong request waiting for a lock holds up even weak requests behind it. A waiting session checks for deadlock cycles after deadlock_timeout and cancels one transaction."
+  breaks="A transaction left idle holds rows for everyone; an ALTER TABLE queued behind a long transaction freezes every query on the table; a plain CREATE INDEX blocks writes; transactions that lock rows in different orders deadlock; terminating or timing out a session rolls back its work."
+  misconception="That slow means busy, that SELECTs never block, that a fast ALTER is a safe ALTER, that pg_blocking_pids names the culprit, that idle in transaction is harmless, and that deadlocks resolve instantly."
+/>
+
+## Test yourself
+
+<Quiz
+  questions={[
+    {
+      q: "A one-row lookup by primary key takes 2.57 seconds while the CPU is idle. pg_stat_activity shows wait_event_type 'Lock'. What is it doing?",
+      options: ["Reading a lot of pages", "Waiting for a lock that another session holds or is queued for", "Sorting", "Waiting for the disk"],
+      answer: 1,
+      why: "It did no work at all: it was in the queue behind an ALTER TABLE that was waiting for a report.",
+    },
+    {
+      q: "Session C's pg_blocking_pids returns B's pid. B's returns A's. A's is empty, and A is 'idle in transaction'. Who do you deal with?",
+      options: ["C", "B", "A, the root of the chain", "All three"],
+      answer: 2,
+      why: "B and C are victims. A holds the lock and isn't waiting for anything: it's waiting for its app.",
+    },
+    {
+      q: "What does a 'SELECT … FROM orders' have to wait for?",
+      options: ["Nothing, ever", "Only a lock in AccessExclusive mode, such as one held or requested by ALTER TABLE or TRUNCATE", "Any UPDATE on orders", "Any open transaction"],
+      answer: 1,
+      why: "AccessShareLock conflicts only with AccessExclusiveLock, but it also queues behind one that's waiting.",
+    },
+    {
+      q: "Why did five lookups wait for a report, when their locks didn't conflict with the report's?",
+      options: ["The report was using all the CPU", "They queued behind the ALTER TABLE, which was waiting for the report", "Postgres locks whole tables for every SELECT", "The lookups needed the report's result"],
+      answer: 1,
+      why: "New lock requests don't jump the queue: they waited behind the ALTER's AccessExclusiveLock request.",
+    },
+    {
+      q: "What does SET lock_timeout = '1s' do to a migration's ALTER TABLE that can't get its lock?",
+      options: ["Makes the ALTER faster", "Cancels the ALTER after a second, so the queries behind it can go on", "Kills the session holding the lock", "Nothing for ALTER TABLE"],
+      answer: 1,
+      why: "ERROR: canceling statement due to lock timeout after 1004 ms, and the lookups behind it finished.",
+    },
+    {
+      q: "Which statement blocks writes to a table until it finishes?",
+      options: ["CREATE INDEX CONCURRENTLY", "A plain CREATE INDEX", "SELECT", "VACUUM"],
+      answer: 1,
+      why: "A plain CREATE INDEX holds a ShareLock, which conflicts with the RowExclusiveLock every write needs.",
+    },
+    {
+      q: "Two transfers deadlocked. How long did the error take to appear, and why?",
+      options: ["Instantly: Postgres sees deadlocks right away", "About a second: a waiting session only checks for cycles after deadlock_timeout", "30 seconds", "Never: they wait forever"],
+      answer: 1,
+      why: "deadlock_timeout is 1 s by default; the error came after 1,003.6 ms.",
+    },
+    {
+      q: "What's the reliable fix for two transactions that deadlock on the same pair of rows?",
+      options: ["Raise deadlock_timeout", "Lock the rows in the same order in every transaction, and retry on 40P01", "Use a bigger server", "Turn off deadlock detection"],
+      answer: 1,
+      why: "With both transfers locking ids 1 then 2, the second simply waited 515 ms and both succeeded.",
+    },
+  ]}
+/>
+
+## Interview questions you should be able to answer
+
+<Interview>
+<Question q="A query that should be instant is taking seconds and the database CPU is low. How do you investigate?">
+Check pg_stat_activity for the session: a wait_event_type of Lock means it's waiting on another session. Use pg_blocking_pids to find who's ahead of it, and keep following the chain until you reach a session that isn't blocked, usually one that's idle in transaction or running a long statement. Look at that session's application_name, transaction age and last query to find the code path. Then decide whether to wait, cancel or terminate it, and fix the cause: transactions held open across slow calls, missing rollbacks, or a migration without a lock_timeout.
+</Question>
+<Question q="Why can an ALTER TABLE that adds a nullable column take down an application?">
+Most ALTER TABLE forms need an AccessExclusiveLock, which conflicts with every other lock, including the AccessShareLock that plain SELECTs take. If any transaction holds a lock on the table, the ALTER waits; and while it waits, new lock requests queue behind it instead of being granted, so every query on the table stops until the ALTER gets its lock and finishes. The fix is a short lock_timeout on migrations with retries, and checking for long-running transactions before deploying.
+</Question>
+<Question q="What does 'idle in transaction' mean, and why is it dangerous?">
+The session has an open transaction but isn't running a statement: the application started a transaction and is doing something else, or forgot to commit or roll back. Its transaction still holds every lock it took, so rows it changed stay locked, and while it stays open it can also stop VACUUM from removing dead row versions in that database. idle_in_transaction_session_timeout limits it, and application code should never make network calls inside a transaction.
+</Question>
+<Question q="How does Postgres detect and resolve deadlocks?">
+A session waiting for a lock sets a timer for deadlock_timeout, one second by default. When it fires, the session checks the wait-for graph for a cycle that includes it. If there is one, it aborts a transaction in the cycle with SQLSTATE 40P01 and logs the details, including the queries; the others proceed. Which transaction is aborted isn't something to rely on, so applications should retry on 40P01 and avoid deadlocks by acquiring locks in a consistent order.
+</Question>
+<Question q="What is the difference between lock_timeout, statement_timeout and idle_in_transaction_session_timeout?">
+lock_timeout cancels a statement that waits longer than the limit to acquire a lock; the session that holds the lock is unaffected. statement_timeout cancels any statement that runs longer than the limit, waiting included. idle_in_transaction_session_timeout terminates a session that sits idle inside an open transaction for too long, which releases the locks it holds. They protect different sides: the waiter, the runner, and everyone waiting on an idle holder.
+</Question>
+<Question q="Which operations take locks that block normal application traffic, and what are the safer alternatives?">
+ALTER TABLE in most forms, TRUNCATE, DROP and LOCK TABLE take AccessExclusiveLock and block even reads; a plain CREATE INDEX blocks writes; VACUUM FULL and CLUSTER rewrite the table under an exclusive lock. Safer: CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY, adding constraints as NOT VALID and validating later, lock_timeout with retries for any ALTER, and running heavy maintenance in quiet hours.
+</Question>
+</Interview>
+
+## What's next
+
+In this post, sessions waited for each other inside Postgres. Tomorrow, the app waits before it even gets in: **Your Database Is Fine. Why Is Your App Timing Out?** What a database connection really costs, why apps borrow them from a pool, and how a few slow queries, or one leaked connection, empty that pool while the database sits idle.
+
+### Sources and further reading
+
+- PostgreSQL docs: [Explicit Locking](https://www.postgresql.org/docs/current/explicit-locking.html): table lock modes, which ones conflict, row locks and deadlocks
+- PostgreSQL docs: [pg_stat_activity](https://www.postgresql.org/docs/current/monitoring-stats.html), [pg_locks](https://www.postgresql.org/docs/current/view-pg-locks.html), [pg_blocking_pids](https://www.postgresql.org/docs/current/functions-info.html) and [pg_terminate_backend](https://www.postgresql.org/docs/current/functions-admin.html)
+- PostgreSQL docs: [client settings](https://www.postgresql.org/docs/current/runtime-config-client.html): `lock_timeout`, `statement_timeout`, `idle_in_transaction_session_timeout`, `transaction_timeout`
+- PostgreSQL docs: [deadlock_timeout](https://www.postgresql.org/docs/current/runtime-config-locks.html) and [log_lock_waits](https://www.postgresql.org/docs/current/runtime-config-logging.html)
+- PostgreSQL docs: [ALTER TABLE](https://www.postgresql.org/docs/current/sql-altertable.html), including the lock each form takes
