@@ -610,6 +610,22 @@ const MOTIFS: Record<Motif, React.ReactNode> = {
       <circle cx="80" cy="50" r="4" className="thumb-pulse fill-bad" />
     </>
   ),
+  // Requests queued in front of a pool whose every connection is busy, and the database behind it.
+  pool: (
+    <>
+      {[12, 22, 32, 42].map((x, i) => (
+        <circle key={x} cx={x} cy="50" r="3.5" className={i === 3 ? "thumb-pulse fill-accent-soft" : "fill-accent-soft/60"} />
+      ))}
+      <rect x="54" y="24" width="52" height="52" rx="6" strokeWidth="1.5" className="fill-card stroke-line-strong" />
+      {[31, 42, 53, 64].map((y, i) => (
+        <rect key={y} x="61" y={y} width="38" height="6" rx="3" className="thumb-grow fill-teal-soft" style={{ animationDelay: `${i * 0.18}s` }} />
+      ))}
+      <path d="M108 50 H120" strokeWidth="1.6" strokeDasharray="3 3" className="thumb-flow stroke-teal-soft" />
+      <path d="M124 32 V68 A14 5 0 0 0 152 68 V32" strokeWidth="1.5" className="fill-card stroke-line-strong" />
+      <ellipse cx="138" cy="32" rx="14" ry="5" strokeWidth="1.5" className="fill-card stroke-line-strong" />
+      <path d="M124 44 A14 5 0 0 0 152 44 M124 56 A14 5 0 0 0 152 56" strokeWidth="1.2" fill="none" className="stroke-line-strong" />
+    </>
+  ),
   // A project, its packages, and the one shared store they all link into.
   deps: (
     <>
