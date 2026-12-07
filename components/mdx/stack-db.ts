@@ -7,6 +7,173 @@ import type { StackData } from "./stack-data";
  * 1,000,000 orders in 7,470 pages.
  */
 
+/* ------------------------------------------------------------------ a write, a crash, a replay */
+
+const PAGE = "table page in memory";
+const WALBUF = "WAL buffers in memory";
+const WALFILE = "WAL file on disk";
+const TABLE = "table file on disk";
+
+export const WAL: StackData = {
+  title: "Where your row is, step by step",
+  sub: "INSERT INTO payments … · PostgreSQL 18.7 in Docker · the files checked with grep",
+  rowsTitle: "The places a row can be",
+  termTitle: "psql, pg_waldump and the server log",
+  sizeMax: 16020,
+  scenarios: [
+    {
+      id: "commit",
+      label: "INSERT, then COMMIT",
+      intro:
+        "Two small payments inserted into a fresh table, each in its own transaction. Watch which copies are in memory and which are on disk at each step. We checked the files themselves with grep.",
+      start: [
+        { label: PAGE, tone: "muted" },
+        { label: WALBUF, tone: "muted" },
+        { label: WALFILE, tone: "muted" },
+        { label: TABLE, tone: "muted" },
+      ],
+      steps: [
+        {
+          title: "INSERT: change the page in memory, and log it",
+          caption:
+            "Postgres puts the row into the table's page in shared buffers, and marks the page dirty: changed in memory, not yet on disk. It also writes a record describing the change into the WAL buffers. Nothing has touched the disk yet.",
+          rows: [
+            { label: PAGE, detail: "page 0, slot 2: id 2, 120.00", badge: { text: "dirty", tone: "warn" }, tone: "warn" },
+            { label: WALBUF, detail: "Heap INSERT off: 2 · Btree INSERT_LEAF off: 2", badge: { text: "logged in memory", tone: "warn" }, tone: "warn" },
+            { label: WALFILE, badge: { text: "not yet" }, tone: "muted" },
+            { label: TABLE, badge: { text: "not yet" }, tone: "muted" },
+          ],
+          term: ["INSERT 0 1", "rmgr: Heap   len (rec/tot): 94/94, tx: 286725, … desc: INSERT off: 2", "rmgr: Btree  len (rec/tot): 64/64, tx: 286725, … desc: INSERT_LEAF off: 2"],
+        },
+        {
+          title: "COMMIT: force the log to disk, then say yes",
+          caption:
+            "COMMIT adds a 34-byte commit record and asks the operating system to push the log all the way to the disk (fsync). Only when that returns does your app get `COMMIT`. The row is now safe, and it's on disk in exactly one place: the log.",
+          rows: [
+            { label: PAGE, detail: "page 0, slot 2: id 2, 120.00", badge: { text: "still dirty", tone: "warn" }, tone: "warn" },
+            { label: WALBUF, badge: { text: "flushed" }, tone: "muted" },
+            { label: WALFILE, detail: "INSERT + INSERT_LEAF + COMMIT", badge: { text: "on disk", tone: "ok" }, tone: "ok" },
+            { label: TABLE, detail: "8,192 bytes, without the new row", badge: { text: "not yet", tone: "bad" }, tone: "muted" },
+          ],
+          term: [
+            "rmgr: Transaction len (rec/tot): 34/34, tx: 286725, … desc: COMMIT 2026-12-07 02:39:58.013053 UTC",
+            "$ grep -a -c MARKER-second base/16384/24629",
+            "0",
+            "$ grep -a -c MARKER-second pg_wal/000000010000000000000027",
+            "1",
+          ],
+          result: { ok: true, text: "committed: in the log, not in the table file" },
+        },
+        {
+          title: "Later: a checkpoint writes the page",
+          caption:
+            "Every 5 minutes, or sooner if a lot of log piles up, a checkpoint writes every dirty page into the data files. We forced one with `CHECKPOINT`: it wrote 11 pages, and only now does the table file have the row. Until then the file was behind, and that was fine: the log had everything needed to catch it up.",
+          rows: [
+            { label: PAGE, badge: { text: "clean" }, tone: "muted" },
+            { label: WALBUF, badge: { text: "empty" }, tone: "muted" },
+            { label: WALFILE, badge: { text: "on disk" }, tone: "muted" },
+            { label: TABLE, detail: "the page with both payments", badge: { text: "on disk", tone: "ok" }, tone: "ok" },
+          ],
+          term: ["$ psql -c \"CHECKPOINT\"", "LOG:  checkpoint starting: immediate force wait", "LOG:  checkpoint complete: wrote 11 buffers (0.1%) …", "$ grep -a -c MARKER-second base/16384/24629", "1"],
+        },
+      ],
+    },
+    {
+      id: "crash",
+      label: "Crash after COMMIT",
+      intro:
+        "Both payments are committed. A third transaction has inserted a row and hasn't committed. Then we kill every Postgres process at once with `docker kill`, the closest thing to pulling the plug.",
+      steps: [
+        {
+          title: "Before the kill",
+          caption:
+            "Two committed rows live in a dirty page in memory and in the log on disk. A third row, never committed, is in the same memory page, its log record still in memory.",
+          rows: [
+            { label: PAGE, detail: "payments 1 and 2, plus an uncommitted row", badge: { text: "dirty", tone: "warn" }, tone: "warn" },
+            { label: WALBUF, detail: "the uncommitted INSERT", tone: "warn" },
+            { label: WALFILE, detail: "payments 1 and 2, committed", badge: { text: "on disk", tone: "ok" }, tone: "ok" },
+            { label: TABLE, badge: { text: "behind" }, tone: "muted" },
+          ],
+          term: ["$ psql -c \"BEGIN; INSERT … 'MARKER-never-committed'; SELECT pg_sleep(120); COMMIT;\" &", "332 | active | BEGIN; INSERT INTO payments …"],
+        },
+        {
+          title: "docker kill: memory is gone",
+          caption:
+            "Shared buffers and the WAL buffers vanish with the processes. On disk, the table file has neither payment. The log has both committed payments, and nothing of the uncommitted row.",
+          rows: [
+            { label: PAGE, badge: { text: "gone" }, tone: "bad", gone: true },
+            { label: WALBUF, badge: { text: "gone" }, tone: "bad", gone: true },
+            { label: WALFILE, detail: "second payment: 1 match · never-committed: 0", badge: { text: "survived", tone: "ok" }, tone: "ok" },
+            { label: TABLE, detail: "second payment: 0 matches", badge: { text: "behind", tone: "warn" }, tone: "warn" },
+          ],
+          term: ["$ docker kill pg-lab", "# the files, read while Postgres was down:", "table file: second=0 never-committed=0", "wal: second=1 never-committed=0"],
+          result: { ok: false, text: "the data files don't have your committed row" },
+        },
+        {
+          title: "Start: replay the log",
+          caption:
+            "On start, Postgres sees it wasn't shut down cleanly. It reads the log from the last checkpoint and applies every change to the pages again, so committed work comes back. The uncommitted row's record never reached the disk, so there's nothing to bring back. Had it got there, recovery would find no COMMIT for it and treat it as rolled back. Then a checkpoint writes the repaired pages.",
+          rows: [
+            { label: PAGE, detail: "rebuilt from the log", badge: { text: "replayed", tone: "teal" }, tone: "teal" },
+            { label: WALBUF, tone: "muted" },
+            { label: WALFILE, badge: { text: "read from the last checkpoint" }, tone: "muted" },
+            { label: TABLE, detail: "second payment: 1 match", badge: { text: "caught up", tone: "ok" }, tone: "ok" },
+          ],
+          term: [
+            "LOG:  database system was not properly shut down; automatic recovery in progress",
+            "LOG:  redo starts at 0/21D42DA8",
+            "LOG:  redo done at 0/21D4AC78 system usage: … elapsed: 0.01 s",
+            "LOG:  checkpoint starting: end-of-recovery immediate wait",
+            "LOG:  database system is ready to accept connections",
+          ],
+          result: { ok: true, text: "both committed payments back · the uncommitted row gone" },
+        },
+      ],
+    },
+    {
+      id: "async",
+      label: "synchronous_commit = off",
+      intro:
+        "The same crash, under load. pgbench inserts payments as fast as it can from 4 connections for 7 seconds, then we kill Postgres. First with commits that don't wait for the disk, then with the default.",
+      steps: [
+        {
+          title: "Commit without waiting for the disk",
+          caption:
+            "With `synchronous_commit = off`, COMMIT returns as soon as the commit record is in memory, and a background process writes it to disk a moment later (within 600 ms by default). No waiting for the disk: 16,020 inserts per second, against 452 with the default.",
+          rows: [
+            { label: "synchronous_commit = off", size: 16020, sizeLabel: "16,020 commits/s", badge: { text: "0.25 ms each", tone: "teal" }, tone: "teal" },
+            { label: "synchronous_commit = on", size: 452, sizeLabel: "452 commits/s", badge: { text: "8.8 ms each" }, tone: "muted" },
+          ],
+          term: ["tps = 16019.813251   # off", "tps = 452.399371     # on (the default)"],
+        },
+        {
+          title: "Kill it: confirmed commits lost",
+          caption:
+            "pgbench had been told 141,100 inserts were committed. After recovery, 139,389 rows were there. About a tenth of a second of commits was still in Postgres's memory when the processes died: 1,711 payments the app believed were saved.",
+          rows: [
+            { label: "told COMMIT", detail: "number of transactions actually processed", badge: { text: "141,100", tone: "teal" }, tone: "teal" },
+            { label: "rows after recovery", badge: { text: "139,389", tone: "bad" }, tone: "bad" },
+          ],
+          term: ["number of transactions actually processed: 141100", "rows after recovery: 139389"],
+          result: { ok: false, text: "1,711 confirmed commits lost" },
+        },
+        {
+          title: "The default: nothing confirmed is lost",
+          caption:
+            "With `synchronous_commit = on`, every COMMIT waited for the log to reach the disk. pgbench was told 4,279; we found 4,282. The 3 extra were committed, but Postgres died before the reply reached pgbench: from the app's side they looked like failures.",
+          rows: [
+            { label: "told COMMIT", badge: { text: "4,279", tone: "teal" }, tone: "teal" },
+            { label: "rows after recovery", badge: { text: "4,282", tone: "ok" }, tone: "ok" },
+            { label: "committed, reply lost", badge: { text: "3", tone: "warn" }, tone: "warn" },
+          ],
+          term: ["number of transactions actually processed: 4279", "rows after recovery: 4282"],
+          result: { ok: true, text: "0 lost · 3 committed without the app knowing" },
+        },
+      ],
+    },
+  ],
+};
+
 /* ------------------------------------------------------------------ indexes */
 
 export const INDEX: StackData = {
