@@ -184,6 +184,56 @@ export const weeks: Week[] = [
       },
     ],
   },
+  {
+    n: 4,
+    title: "Databases Under the Hood",
+    blurb:
+      "What your database does with every query, one step at a time: how it finds rows, why an index helps and when it doesn't, why a crash doesn't lose what you committed, what happens when two requests change the same row, and why your app can time out while the database sits idle.",
+    days: [
+      {
+        day: 1,
+        title: "You Ran SELECT. What Did the Database Actually Do?",
+        about:
+          "One query, followed from your app into Postgres and back: the process that serves your connection, the parser, the planner and its guesses, the 8 KB pages it reads, and why the same query is instant on your laptop and slow in production.",
+      },
+      {
+        day: 2,
+        title: "You Added an Index. Why Is the Query Still Slow?",
+        about:
+          "How a B-tree finds one row in a million by reading four pages, why the planner sometimes walks past your index, what every index costs your writes, and why page 5,000 of a list is slow when page 1 is instant.",
+      },
+      {
+        day: 3,
+        title: "The Database Crashed Mid-Write. Why Is Your Data Still There?",
+        about:
+          "What an INSERT really writes, and in what order: a page in memory, a record in the write-ahead log, a flush to disk at COMMIT. Then we kill Postgres in the middle of a write and watch it replay the log.",
+      },
+      {
+        day: 4,
+        title: "Two Requests Updated the Same Row. Which One Won?",
+        about:
+          "Transactions and ACID with a real balance update: how two requests that read before they write lose money, what each isolation level lets a transaction see, and the fixes that actually hold.",
+      },
+      {
+        day: 5,
+        title: "Your Query Is Stuck. Who Is It Waiting For?",
+        about:
+          "Row locks, table locks and the queue in front of them: how one forgotten transaction or one ALTER TABLE can freeze every query, how to find who is blocking whom, and why Postgres cancels one side of a deadlock.",
+      },
+      {
+        day: 6,
+        title: "Your Database Is Fine. Why Is Your App Timing Out?",
+        about:
+          "What a database connection really costs, why apps borrow them from a pool, how a few slow queries or one leaked connection empty that pool while the database sits idle, and the N+1 queries that make it worse.",
+      },
+      {
+        day: 7,
+        title: "You Just Saved It. Why Does the Page Still Show the Old Data?",
+        about:
+          "Why databases come in pairs, how a replica copies the primary by replaying its write-ahead log, and why reading from it right after a write can show you the past.",
+      },
+    ],
+  },
 ];
 
 /** Where a post sits in the weekly plan, and what comes after it: the next day, or the next week's first post. */
