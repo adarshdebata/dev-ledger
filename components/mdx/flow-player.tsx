@@ -2,7 +2,29 @@
 
 import { useState } from "react";
 import { motion } from "motion/react";
-import { AppWindow, Box, Boxes, Check, Cloud, Cog, Database, Globe, Network, Package, Server, Split, Terminal, X, type LucideIcon } from "lucide-react";
+import {
+  AppWindow,
+  Box,
+  Boxes,
+  Check,
+  Cloud,
+  Cog,
+  Database,
+  DatabaseBackup,
+  Globe,
+  HardDrive,
+  Layers,
+  Lock,
+  MemoryStick,
+  Network,
+  Package,
+  ScrollText,
+  Server,
+  Split,
+  Terminal,
+  X,
+  type LucideIcon,
+} from "lucide-react";
 import { inline } from "./inline";
 import type { ActorIcon, FlowData, FlowMsg, Tone } from "./flow-data";
 import { PlayerControls, useStepPlayer } from "./step-player";
@@ -21,6 +43,12 @@ const ICONS: Record<ActorIcon, LucideIcon> = {
   container: Box,
   database: Database,
   internet: Globe,
+  memory: MemoryStick,
+  disk: HardDrive,
+  log: ScrollText,
+  lock: Lock,
+  pool: Layers,
+  replica: DatabaseBackup,
 };
 const EASE = [0.22, 1, 0.36, 1] as const;
 
@@ -217,7 +245,15 @@ export default function FlowPlayer({ data }: { data: FlowData }) {
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 transition={{ delay: 0.3 + i * 0.12 }}
-                className={`break-words ${line.includes("[error]") ? "text-bad" : line.includes("[warn]") ? "text-warn" : line.startsWith("#") ? "text-subtle" : "text-fg"}`}
+                className={`break-words ${
+                  line.includes("[error]") || /\b(ERROR|FATAL|PANIC):/.test(line)
+                    ? "text-bad"
+                    : line.includes("[warn]") || line.includes("WARNING:")
+                      ? "text-warn"
+                      : line.startsWith("#")
+                        ? "text-subtle"
+                        : "text-fg"
+                }`}
               >
                 {line}
               </motion.p>
