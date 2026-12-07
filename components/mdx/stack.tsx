@@ -1,6 +1,7 @@
 import { inline } from "./inline";
 import { StackPlayer } from "./lazy";
 import { BUILD, DATA, DIET, ISOLATION, type StackData } from "./stack-data";
+import { INDEX } from "./stack-db";
 
 /**
  * Stack scenarios. Laptops and tablets get the step-by-step player, wide on big screens;
@@ -66,3 +67,4 @@ export const IsolationStack = () => <StackFigure data={ISOLATION} />;
 export const BuildStack = () => <StackFigure data={BUILD} />;
 export const ImageStack = () => <StackFigure data={DIET} />;
 export const DataStack = () => <StackFigure data={DATA} />;
+export const IndexStack = () => <StackFigure data={INDEX} />;
