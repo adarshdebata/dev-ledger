@@ -1,5 +1,6 @@
 import { BALANCER, EDGE, PROXY, type FlowData } from "./flow-data";
 import { COMPOSE_START, CONTAINER_DNS, DOCKER_RUN } from "./flow-docker";
+import { QUERY } from "./flow-db";
 import { inline } from "./inline";
 import { FlowPlayer } from "./lazy";
 
@@ -73,3 +74,4 @@ export const EdgeFlow = () => <FlowFigure data={EDGE} />;
 export const RunFlow = () => <FlowFigure data={DOCKER_RUN} />;
 export const DnsFlow = () => <FlowFigure data={CONTAINER_DNS} />;
 export const ComposeFlow = () => <FlowFigure data={COMPOSE_START} />;
+export const QueryFlow = () => <FlowFigure data={QUERY} />;
