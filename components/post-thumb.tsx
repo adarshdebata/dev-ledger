@@ -588,6 +588,28 @@ const MOTIFS: Record<Motif, React.ReactNode> = {
       <rect x="73" y="12" width="14" height="8" rx="2" className="fill-accent-soft" />
     </>
   ),
+  // Two sessions, each holding one row and waiting for the other's: a cycle that never ends on its own.
+  deadlock: (
+    <>
+      {(
+        [
+          [16, "stroke-teal-soft", "fill-teal-soft"],
+          [104, "stroke-accent-soft", "fill-accent-soft"],
+        ] as const
+      ).map(([x, stroke, fill]) => (
+        <g key={x}>
+          <rect x={x} y="36" width="40" height="28" rx="5" strokeWidth="1.5" className={`fill-card ${stroke}`} />
+          <path d={`M${x + 16} 46 V43 a4 4 0 0 1 8 0 V46`} strokeWidth="1.5" fill="none" className={stroke} />
+          <rect x={x + 13} y="46" width="14" height="10" rx="2" className={fill} />
+        </g>
+      ))}
+      <path d="M58 40 Q80 16 102 40" strokeWidth="1.6" fill="none" strokeDasharray="3 3" className="thumb-flow stroke-teal-soft" />
+      <path d="M97 36 L102 40 L96 42" strokeWidth="1.6" fill="none" strokeLinecap="round" strokeLinejoin="round" className="stroke-teal-soft" />
+      <path d="M102 60 Q80 84 58 60" strokeWidth="1.6" fill="none" strokeDasharray="3 3" className="thumb-flow stroke-accent-soft" />
+      <path d="M63 64 L58 60 L64 58" strokeWidth="1.6" fill="none" strokeLinecap="round" strokeLinejoin="round" className="stroke-accent-soft" />
+      <circle cx="80" cy="50" r="4" className="thumb-pulse fill-bad" />
+    </>
+  ),
   // A project, its packages, and the one shared store they all link into.
   deps: (
     <>
