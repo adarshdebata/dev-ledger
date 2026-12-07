@@ -543,6 +543,34 @@ const MOTIFS: Record<Motif, React.ReactNode> = {
       <circle cx="95" cy="90" r="3.5" className="thumb-pulse fill-accent-soft" />
     </>
   ),
+  // A row in a page in memory that a crash wipes out, the log on disk that kept it, and the replay that writes it into the table file.
+  wal: (
+    <>
+      <rect x="10" y="12" width="42" height="30" rx="4" strokeWidth="1.5" strokeDasharray="3 3" className="fill-card stroke-line-strong" />
+      {[19, 26, 33].map((y, i) => (
+        <rect key={y} x="16" y={y} width={[24, 18, 28][i]} height="3" rx="1.5" className={i === 2 ? "fill-accent-soft" : "fill-line-strong"} />
+      ))}
+      <path d="M64 14 l-6 10 h7 l-6 11" strokeWidth="1.8" fill="none" strokeLinecap="round" strokeLinejoin="round" className="thumb-pulse stroke-bad" />
+      <path d="M31 44 V56" strokeWidth="1.6" strokeDasharray="3 3" className="thumb-flow stroke-accent-soft" />
+      <rect x="10" y="58" width="96" height="16" rx="4" strokeWidth="1.5" className="fill-card stroke-line-strong" />
+      {(
+        [
+          [14, 14],
+          [31, 20],
+          [54, 12],
+          [69, 16],
+          [88, 14],
+        ] as const
+      ).map(([x, w], i) => (
+        <rect key={x} x={x} y="62" width={w} height="8" rx="2" className={`thumb-grow ${i === 4 ? "fill-ok" : "fill-teal-soft/55"}`} style={{ animationDelay: `${i * 0.18}s` }} />
+      ))}
+      <path d="M108 66 H118" strokeWidth="1.6" strokeDasharray="3 3" className="thumb-flow stroke-teal-soft" />
+      <rect x="120" y="30" width="30" height="56" rx="4" strokeWidth="1.5" className="fill-card stroke-line-strong" />
+      {[38, 47, 56, 65, 74].map((y, i) => (
+        <rect key={y} x="125" y={y} width={[20, 14, 18, 16, 20][i]} height="3.5" rx="1.75" className={i === 4 ? "thumb-grow fill-teal-soft" : "fill-line-strong"} />
+      ))}
+    </>
+  ),
   // A project, its packages, and the one shared store they all link into.
   deps: (
     <>
