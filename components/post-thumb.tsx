@@ -626,6 +626,23 @@ const MOTIFS: Record<Motif, React.ReactNode> = {
       <path d="M124 44 A14 5 0 0 0 152 44 M124 56 A14 5 0 0 0 152 56" strokeWidth="1.2" fill="none" className="stroke-line-strong" />
     </>
   ),
+  // A primary and its replica: the log streams across, and the replica's newest row arrives a moment late.
+  replica: (
+    <>
+      {[14, 102].map((x, n) => (
+        <g key={x}>
+          <path d={`M${x} 28 V72 A22 6 0 0 0 ${x + 44} 72 V28`} strokeWidth="1.5" className="fill-card stroke-line-strong" />
+          <ellipse cx={x + 22} cy="28" rx="22" ry="6" strokeWidth="1.5" className="fill-card stroke-line-strong" />
+          {[40, 50].map((y) => (
+            <rect key={y} x={x + 9} y={y} width="26" height="4" rx="2" className="fill-line-strong" />
+          ))}
+          <rect x={x + 9} y="60" width="26" height="4" rx="2" className={n === 0 ? "fill-accent-soft" : "thumb-grow fill-accent-soft/70"} />
+        </g>
+      ))}
+      <path d="M62 50 H95" strokeWidth="1.6" strokeDasharray="3 3" className="thumb-flow stroke-teal-soft" />
+      <path d="M91 46 L96 50 L91 54" strokeWidth="1.6" fill="none" strokeLinecap="round" strokeLinejoin="round" className="stroke-teal-soft" />
+    </>
+  ),
   // A project, its packages, and the one shared store they all link into.
   deps: (
     <>
