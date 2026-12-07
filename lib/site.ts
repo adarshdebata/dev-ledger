@@ -193,6 +193,7 @@ export const weeks: Week[] = [
       {
         day: 1,
         title: "You Ran SELECT. What Did the Database Actually Do?",
+        slug: "you-ran-select",
         about:
           "One query, followed from your app into Postgres and back: the process that serves your connection, the parser, the planner and its guesses, the 8 KB pages it reads, and why the same query is instant on your laptop and slow in production.",
       },

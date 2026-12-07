@@ -1,0 +1,373 @@
+---
+title: "You Ran SELECT. What Did the Database Actually Do?"
+subtitle: "On your laptop the query took a fraction of a millisecond. With a million rows, Postgres read 58 MB to return 17 of them. We followed one SELECT through Postgres 18: its own process, the parser, the planner's guesses and every 8 KB page."
+date: 2026-12-07
+series: 4
+roadmap: [61]
+tags: [databases, postgres, sql, performance, debugging]
+author: adarshdebata
+thumb: query
+summary: "A SELECT arrives as text at a process Postgres started just for your connection. The parser checks the grammar, the analyzer looks up the names, the planner guesses how many rows will match from the table's statistics and picks a plan, and the executor pulls rows through that plan, one 8 KB page at a time. With no index on customer_id, finding one customer's 17 orders meant reading all 7,470 pages and throwing away 999,983 rows: 0.15 ms on a 1,000-row table, 50 to 90 ms on a million. EXPLAIN ANALYZE shows all of it: the plan, the guesses next to reality, the rows thrown away and where every page came from."
+---
+
+**You use it every day. But do you actually know what happens underneath?** Last week ended with a database that took 13 seconds to start. This week we go inside it, and we start with the thing you ask a database to do more than anything else: give you some rows back.
+
+Every query in this week's posts ran on PostgreSQL 18.7 in Docker, mostly against a table of one million orders. Every number and every line of output is real.
+
+## What you see
+
+A page that lists one customer's orders. On your laptop it's instant. In production it's slow, and the logs say the query is the slow part. Here is the query, and what Postgres says when you ask it to explain itself:
+
+```sql
+SELECT id, amount, created_at FROM orders WHERE customer_id = 4242;
+```
+
+```text title="EXPLAIN ANALYZE on 1,000,000 orders (real output)"
+Gather  (cost=1000.00..13680.43 rows=21 width=22) (actual time=20.352..90.108 rows=17.00 loops=1)
+  Workers Planned: 2
+  Workers Launched: 2
+  Buffers: shared read=7470
+  ->  Parallel Seq Scan on orders  (cost=0.00..12678.33 rows=9 width=22) (actual time=16.992..68.120 rows=5.67 loops=3)
+        Filter: (customer_id = 4242)
+        Rows Removed by Filter: 333328
+        Buffers: shared read=7470
+Planning Time: 0.235 ms
+Execution Time: 90.147 ms
+```
+
+The same query on a copy with the first 1,000 orders, the size of a typical laptop database:
+
+```text title="the same query on 1,000 orders (real output, shortened)"
+Seq Scan on orders_dev  (cost=0.00..20.50 rows=1 width=22) (actual time=0.131..0.131 rows=0.00 loops=1)
+  Filter: (customer_id = 4242)
+  Rows Removed by Filter: 1000
+  Buffers: shared hit=8
+Execution Time: 0.152 ms
+```
+
+0.15 milliseconds against 90. Same query, same code. By the end of this post you'll be able to read every line of both.
+
+<Predict
+  question="The big table has 1,000,000 orders and the query returns 17 of them. How many rows did Postgres look at to find those 17?"
+  options={[
+    "17: it went straight to them",
+    "About 1,000: it read a sample",
+    "All 1,000,000",
+    "None: the answer came from a cache",
+  ]}
+  answer={2}
+>
+**All of them.** Three processes each checked about a third of the table (`loops=3`) and each threw away 333,328 rows (`Rows Removed by Filter`). Nothing tells Postgres where customer 4242's orders are, so the only way to find them is to look at every row. That's what `Seq Scan` means.
+</Predict>
+
+## What's underneath
+
+### Your query gets its own process
+
+Your app doesn't hand the query to "the database". Postgres starts a separate operating-system process for every connection, called a <Term id="backend-process">backend process</Term>, and that process does everything for every query sent on that connection. You can see them with `ps` inside the container:
+
+```text title="ps inside the Postgres container, with two connections open (real output, shortened)"
+  PID COMMAND
+    1 postgres
+   28 postgres: io worker 0
+   31 postgres: checkpointer
+   32 postgres: background writer
+   34 postgres: walwriter
+  118 postgres: postgres shop [local] SELECT
+  125 postgres: postgres shop 127.0.0.1(38300) SELECT
+```
+
+The first few are Postgres's own helpers. The last two are connections: user `postgres`, database `shop`, where it came from, and what it's doing right now. One process per connection is why connections are expensive, a story for [later this week](/posts/database-fine-app-timing-out/).
+
+### Parse, then analyze: grammar first, names second
+
+The query arrives as plain text. The **parser** reads it and checks only the grammar: keywords, commas and brackets. It doesn't know what tables you have. A typo stops the query here, before any data is touched:
+
+```text title="stopped by the parser (real output)"
+SELEC id FROM orders;
+ERROR:  syntax error at or near "SELEC"
+
+SELECT id FROM order;
+ERROR:  syntax error at or near "order"
+```
+
+The second one surprises people: `ORDER` is a keyword, so a table called `order` has to be written `"order"` in quotes, every time.
+
+Next, the **analyzer** looks up every name in Postgres's own catalog: `orders` is a table, `customer_id` is an integer column. A name that doesn't exist fails here, often with a helpful hint:
+
+```text title="stopped by the analyzer (real output)"
+SELECT idd FROM orders;
+ERROR:  column "idd" does not exist
+HINT:  Perhaps you meant to reference the column "orders.id".
+```
+
+If `orders` were a view, this is also where it would be swapped for the query behind it.
+
+### The planner guesses, then chooses
+
+There are usually several ways to run a query: read the whole table, use an index, join in one order or another. The <Term id="query-planner">query planner</Term> picks one, and it picks before it reads a single row. So it has to guess how many rows each step will produce, and it guesses from <Term id="table-statistics">statistics</Term> that Postgres keeps about every table:
+
+```text title="what the planner knew about orders (real output, shortened)"
+ relpages | reltuples
+     7470 |     1e+06
+
+   attname   | n_distinct |        most_common_vals        |  most_common_freqs
+-------------+------------+--------------------------------+----------------------
+ customer_id |      48048 | {25895,30950}                  | {0.0002,0.0002}
+ status      |          4 | {paid,pending,refunded,failed} | {0.8988,0.0718,0.0250,0.0044}
+```
+
+About a million rows in 7,470 pages, and about 48,048 different customers. A million divided by 48,048 is about 21, which is exactly the `rows=21` in the plan. The real answer was 17: a good guess.
+
+The planner then prices each possible plan in its own units (the `cost=` numbers) and takes the cheapest. Here there was only one real option, because nothing points to customer 4242's rows: read everything. Because the table is big, it split the reading between itself and two helper processes. That whole decision, the <Term id="execution-plan">execution plan</Term>, took a quarter of a millisecond (`Planning Time: 0.235 ms`).
+
+### The executor reads pages, not rows
+
+A table is a file, and the file is cut into <Term id="db-page">pages</Term> of 8 KB. Each row lives at a page number and a slot inside that page, and Postgres will show you where:
+
+```text title="where some rows live (real output, shortened)"
+   ctid    |   id    
+-----------+---------
+ (0,1)     |       1
+ (0,133)   |     133
+ (1,1)     |     134
+ (7469,75) | 1000000
+```
+
+Page 0 holds the first 133 orders, order 134 starts page 1, and the millionth order sits in slot 75 of page 7,469. To look at one row, Postgres reads its whole page. To look at every row, it reads every page.
+
+Each page is asked for in <Term id="shared-buffers">shared buffers</Term>, Postgres's own page cache in memory. A page found there is a `hit`; one that has to come from the operating system is a `read`. Press **Next** to follow the query, then try the other scenarios:
+
+<QueryFlow />
+
+Two things in there surprise most people.
+
+First, **running it again didn't put the table in the cache.** The second run still showed `read=7188`. A table bigger than a quarter of the cache is scanned through a small ring of buffers that keeps getting reused, so one big scan can't throw everything else out of memory. After two full scans, only 564 of the 7,470 pages were cached. The second run was faster anyway, because the operating system keeps its own copy of recently read files in memory, below Postgres.
+
+Second, **the rows came back in no particular order.** Our 17 rows arrived with order 620,778 before order 449,511, because three processes were reading different parts of the table at once. Without `ORDER BY`, there is no order, even when it looks like there is.
+
+### LIMIT can stop a scan early. ORDER BY can't.
+
+The executor works like a pipe: the top of the plan asks the step below it for one row at a time. `LIMIT 10` just stops asking after ten. So `SELECT * FROM orders LIMIT 10` read 3 pages and finished in 1.4 ms.
+
+<Predict
+  question="Same table, no index on amount. SELECT * FROM orders ORDER BY amount DESC LIMIT 10. How many pages does Postgres read?"
+  options={["About 3, like LIMIT 10 alone", "Exactly 10, one per row", "All 7,470 of them", "None: it uses statistics to find the biggest amounts"]}
+  answer={2}
+>
+**All 7,470.** The ten biggest amounts could be on any page, so the first row can't be returned until every row has been seen. Postgres is clever about the sorting: it keeps only the best ten while it reads (`top-N heapsort`, 25 kB of memory). It still reads the whole table: 328 ms, against 1.4 ms without the `ORDER BY`.
+</Predict>
+
+### When the guesses are wrong
+
+The planner is only as good as its statistics. We copied the million orders into a new table and queried it before Postgres had looked at it:
+
+```text title="a table that was never analyzed (real output, shortened)"
+Gather  (cost=1000.00..12094.53 rows=3175 width=68) (actual time=3.713..239.644 rows=899674.00 loops=1)
+  Workers Planned: 2
+Execution Time: 305.521 ms
+```
+
+With no statistics, Postgres guessed the table held about 635,000 rows (from the file's size) and that `status = 'paid'` would match half a percent of them: 3,175. The real number was 899,674. After `ANALYZE orders_import` it expected 898,267, dropped the parallel workers, and finished in 220 ms.
+
+Postgres normally refreshes statistics on its own (autovacuum analyzes a table after enough of it changes). The gap appears right after a big import or a fresh table in a migration, which is exactly when someone runs a report on it. A guess 280 times too small cost us 86 ms here. In a query with joins, a guess that wrong can pick the wrong way to join, and that's how a query that took milliseconds yesterday takes minutes today.
+
+### Sorting needs memory, and spills when it runs out
+
+A sort without `LIMIT` has to hold everything it sorts. Each sort step may use <Term id="work-mem">work_mem</Term>, 4 MB by default; past that, it spills to temporary files:
+
+```text title="sorting a million rows, 4 MB vs 256 MB of work_mem (real output, two excerpts)"
+Sort Method: external merge  Disk: 41944kB
+Execution Time: 1980.004 ms
+
+Sort Method: quicksort  Memory: 72235kB
+Execution Time: 935.855 ms
+```
+
+Twice as fast in memory. Don't raise `work_mem` for the whole server because of this, though: it's the limit for *each* sort or hash step, in *each* query, in *each* connection, so a big value multiplies quickly. Raise it for the one query that needs it (`SET LOCAL work_mem` inside a transaction), or avoid the sort with an index, which is tomorrow's post.
+
+### The order you write isn't the order it runs
+
+SQL is written `SELECT … FROM … WHERE … ORDER BY`, but it's evaluated roughly in this order:
+
+```text
+FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT
+```
+
+That's why an alias from `SELECT` doesn't exist yet in `WHERE`:
+
+```text title="real output"
+SELECT status AS s FROM orders WHERE s = 'paid' LIMIT 1;
+ERROR:  column "s" does not exist
+```
+
+Postgres does let you use the alias in `GROUP BY` and `ORDER BY` (`GROUP BY s` worked), which makes the rule feel random until you know the order.
+
+### What reaches your app
+
+The rows go back over the connection, and your driver turns them into objects. node-postgres, like most drivers, collects every row before it gives you the result. We asked for the whole table from a Node.js app:
+
+```text title="SELECT * FROM orders from node-postgres 8.23 (real output)"
+SELECT * FROM orders: 1000000 rows in 7635 ms
+heapUsed 7 MB -> 316 MB, rss 58 MB -> 457 MB
+first row: {"id":"1","customer_id":37148,"status":"paid","amount":"4683.66","created_at":"2026-01-01T00:00:30.000Z"}
+```
+
+A third of a gigabyte of memory for one query. Look at the first row too: `id` and `amount` arrived as strings. A `bigint` can be bigger than the largest whole number JavaScript can hold exactly, and `numeric` holds exact decimals JavaScript numbers can't, so the driver hands them over as text rather than round them. (Turning them into numbers carelessly is how you get [the bug that had a date on it](/case-studies/the-bug-that-had-a-date-on-it/).)
+
+<Callout type="story" title="Think of it like this">
+A library with no catalogue. You ask the librarian for every book by one author. The librarian (your backend process) first checks your request makes sense, then glances at rough notes ("about 48,000 authors here, so maybe 21 books"), then walks every shelf (page), pulls out every book (row), checks the author and puts most of them back. Ask for "any ten books" and they grab the first ten off the first shelf. Ask for "the ten most expensive books" and they have to look at every book in the building before they can hand you the first one.
+</Callout>
+
+## What breaks
+
+| What you see | What's really happening | Fix |
+| --- | --- | --- |
+| Instant on your laptop, slow in production | A `Seq Scan` that reads 8 pages locally and 7,470 in production | Look for `Seq Scan` with a big `Rows Removed by Filter`; an index, [tomorrow's post](/posts/you-added-an-index/) |
+| `LIMIT 10` is still slow | `ORDER BY` on a column with no index: every row must be seen first | An index on the sort column, so rows come out already sorted |
+| A query got slow right after an import | No or stale statistics: estimates far from actual rows, so a bad plan | `ANALYZE` after bulk loads; compare `rows=` estimated with actual |
+| Slow sorts, temp files on the server | `Sort Method: external merge Disk:` because the sort outgrew `work_mem` | `SET LOCAL work_mem` for that query, or an index that avoids the sort |
+| `syntax error at or near "order"` | `ORDER` is a reserved word | Quote it (`"order"`) or pick another name |
+| `column "s" does not exist` for an alias you just defined | `WHERE` runs before `SELECT`, so the alias doesn't exist yet | Repeat the expression, or wrap the query in a subquery |
+| Memory jumps or the app crashes on a listing endpoint | The driver loads every row into memory | `LIMIT` and pages, or stream with a cursor |
+| IDs and amounts arrive as strings | `bigint` and `numeric` don't fit JavaScript numbers safely | Convert on purpose: `BigInt` or a decimal library, never `parseInt` on big IDs |
+
+## Field notes: reading a slow query
+
+<Steps>
+<Step title="Get the real query">
+From your logs, with its real parameters. Postgres can log every query slower than a threshold (`log_min_duration_statement`), and the `pg_stat_statements` extension keeps totals per query, so you can see which ones cost the most time overall.
+</Step>
+<Step title="Run EXPLAIN ANALYZE on it">
+<Term id="explain-analyze">EXPLAIN ANALYZE</Term> runs the query for real and shows the plan with real numbers. Since Postgres 18 it includes the `Buffers:` lines by default; on older versions write `EXPLAIN (ANALYZE, BUFFERS)`. Because it really runs, wrap an `UPDATE` or `DELETE` in `BEGIN; … ROLLBACK;`.
+</Step>
+<Step title="Read it from the inside out">
+The most indented step runs first and feeds the one above it. Each line shows the guess (`cost`, `rows`) and then what happened (`actual time`, `rows`, `loops`). The actual numbers are per loop: `rows=5.67 loops=3` means three processes found about 17 rows between them.
+</Step>
+<Step title="Compare the guess with the truth">
+Estimated `rows` ten times or more away from actual `rows` means the planner was working from bad information. Run `ANALYZE` on the table and look again.
+</Step>
+<Step title="Find the waste">
+A big `Rows Removed by Filter` means rows read for nothing. `Sort Method: external merge` means a sort spilled to disk. A large `read=` count means pages that weren't in Postgres's cache.
+</Step>
+<Step title="Compare with what the app sees">
+If `Execution Time` is 5 ms but your app waits 500 ms, the time is outside the query: the network, waiting for a free connection, or turning a huge result into objects.
+</Step>
+</Steps>
+
+## What developers often get wrong
+
+**"SQL runs in the order I wrote it."** It runs `FROM`, `WHERE`, `GROUP BY`, then `SELECT`, then `ORDER BY` and `LIMIT`.
+
+**"The database only reads the rows I asked for."** It reads pages, and without an index, all of them: 7,470 pages for 17 rows.
+
+**"LIMIT makes any query cheap."** Not with an `ORDER BY` it can't satisfy from an index. Then it reads everything first.
+
+**"Rows come back in the order they were inserted."** Without `ORDER BY` there's no promised order, and parallel scans really do mix them up.
+
+**"The second run is fast because the database cached the table."** Postgres kept 564 of 7,470 pages. The operating system's cache did most of the work.
+
+**"EXPLAIN shows what happened."** Plain `EXPLAIN` shows the plan and its guesses. Only `EXPLAIN ANALYZE` runs the query and shows what really happened.
+
+## Summary
+
+<FiveQuestions
+  problem="Getting exactly the rows you asked for out of tables far too big to read in full every time, while you only say what you want, never how to find it."
+  sees="A query that's instant on a small local database and slow in production; EXPLAIN ANALYZE with Seq Scan, a huge Rows Removed by Filter, thousands of buffers read, and estimates far from actual rows."
+  underneath="Each connection gets its own backend process. The parser checks grammar, the analyzer resolves names, the planner estimates row counts from statistics and picks the cheapest plan, and the executor pulls rows through the plan, reading whole 8 KB pages via shared buffers. Big scans use a small ring of buffers so they don't flush the cache."
+  breaks="Full scans that grow with the table, ORDER BY with LIMIT that still reads everything, stale statistics that lead to bad plans, sorts spilling to disk past work_mem, reserved words and aliases in WHERE, and drivers that load every row into memory."
+  misconception="That SQL runs in written order, that the database reads only matching rows, that LIMIT is always cheap, that rows have a natural order, that a second run means the table is cached, and that EXPLAIN shows what actually happened."
+/>
+
+## Test yourself
+
+<Quiz
+  questions={[
+    {
+      q: "Who runs your query inside Postgres?",
+      options: ["One shared server thread for everyone", "A separate backend process started for your connection", "The operating system's query engine", "Your app, after Postgres sends it the table"],
+      answer: 1,
+      why: "ps inside the container showed one postgres process per connection, labelled with the user, database and client address.",
+    },
+    {
+      q: "SELECT idd FROM orders fails with 'column \"idd\" does not exist'. Which stage stopped it?",
+      options: ["The parser", "The analyzer, when it looked the name up in the catalog", "The executor, after reading the table", "The planner"],
+      answer: 1,
+      why: "The grammar was fine, so the parser passed it. The name lookup failed, before any page was read.",
+    },
+    {
+      q: "Where did the planner's estimate of 21 rows come from?",
+      options: ["A sample read at query time", "Stored statistics: about 1,000,000 rows and 48,048 distinct customers", "The previous run's result", "A fixed default of 21"],
+      answer: 1,
+      why: "1,000,000 divided by 48,048 is about 21. The real answer was 17.",
+    },
+    {
+      q: "What does 'Rows Removed by Filter: 333328' with loops=3 tell you?",
+      options: ["333,328 rows were deleted", "Each of three processes read and discarded about 333,328 rows that didn't match", "333,328 rows are missing statistics", "The query was cancelled"],
+      answer: 1,
+      why: "Rows read for nothing. Nearly a million in total, to return 17.",
+    },
+    {
+      q: "SELECT * FROM orders ORDER BY amount DESC LIMIT 10, with no index on amount. How much does it read?",
+      options: ["10 rows", "3 pages", "Every page: the first row can't be returned until all rows are seen", "Only the cached pages"],
+      answer: 2,
+      why: "It read all 7,470 pages and took 328 ms. LIMIT 10 without ORDER BY read 3 pages in 1.4 ms.",
+    },
+    {
+      q: "Why did a second full scan still show read=7188 instead of all hits?",
+      options: ["The cache is disabled by default", "Big scans use a small, reused ring of buffers so they can't fill the cache", "The table changed between runs", "EXPLAIN never counts hits"],
+      answer: 1,
+      why: "Only 564 of 7,470 pages ended up cached. The operating system's file cache made the reads fast anyway.",
+    },
+    {
+      q: "A freshly loaded table gets an estimate of 3,175 rows where 899,674 come back. What's the fix?",
+      options: ["Add LIMIT", "ANALYZE the table so the planner has real statistics", "Restart Postgres", "Increase shared_buffers"],
+      answer: 1,
+      why: "After ANALYZE it estimated 898,267, chose a simpler plan, and ran in 220 ms instead of 306.",
+    },
+    {
+      q: "Why does node-postgres return a bigint id as the string \"1\"?",
+      options: ["A driver bug", "A bigint can exceed what a JavaScript number holds exactly, so it isn't rounded silently", "Postgres stores ids as text", "JSON can't hold numbers"],
+      answer: 1,
+      why: "Numbers above 2^53 − 1 would be rounded. Converting them is your decision, with BigInt or by keeping them as strings.",
+    },
+  ]}
+/>
+
+## Interview questions you should be able to answer
+
+<Interview>
+<Question q="What happens, step by step, when Postgres receives a SELECT?">
+The query text arrives at the backend process serving that connection. The parser checks the syntax and builds a parse tree; the analyzer resolves table and column names against the system catalog and checks types; the rewriter expands views and rules; the planner estimates row counts from statistics, prices the possible plans and picks the cheapest; the executor runs the plan as a tree of nodes that pull rows from each other, reading 8 KB pages through shared buffers; and the result rows are sent back to the client.
+</Question>
+<Question q="What's the difference between EXPLAIN and EXPLAIN ANALYZE?">
+EXPLAIN only plans the query and prints the chosen plan with estimated costs and row counts. EXPLAIN ANALYZE actually executes it and adds the real time, rows, loops and buffer usage for every node, so you can compare estimates with reality. Because it executes, it has side effects for INSERT, UPDATE and DELETE, so wrap those in a transaction you roll back.
+</Question>
+<Question q="Why can a query be fast in development and slow in production with the same code?">
+The plan and the work depend on the data. A sequential scan over 1,000 rows reads 8 pages; over a million rows it reads thousands. Statistics, data distribution and cache contents differ too, so the planner may even choose a different plan. Test with production-sized data and read EXPLAIN ANALYZE from the slow environment.
+</Question>
+<Question q="How does the planner estimate how many rows a WHERE clause will return?">
+From statistics gathered by ANALYZE and stored in pg_statistic (readable through pg_stats): the table's approximate row and page counts, the number of distinct values, the most common values with their frequencies, and histograms of the rest. With no statistics it falls back on defaults, such as half a percent for an equality, which can be wildly wrong.
+</Question>
+<Question q="Why doesn't LIMIT always make a query fast?">
+LIMIT stops the executor after enough rows, which helps only if rows come out of the plan in the right order cheaply. With ORDER BY on a column the planner can't read in order, such as one without an index, every row must be read and sorted, or at least compared, before the first one can be returned.
+</Question>
+<Question q="What is shared_buffers, and why might a large table not end up in it after you read it?">
+It's Postgres's own cache of 8 KB pages in shared memory, 128 MB by default. Scans of tables larger than a quarter of it use a small ring of buffers that is recycled, so a single big scan can't evict the rest of the working set. The operating system's page cache still holds the file, which is why repeated scans get faster even though Postgres reports them as reads.
+</Question>
+</Interview>
+
+## What's next
+
+Our query read a million rows to find 17, because nothing told Postgres where customer 4242's orders were. Tomorrow we give it something: **You Added an Index. Why Is the Query Still Slow?** How a B-tree finds one row in a million by reading four pages, why the planner sometimes walks right past your index, and why page 5,000 of a list is slow when page 1 is instant.
+
+### Sources and further reading
+
+- PostgreSQL docs: [The Path of a Query](https://www.postgresql.org/docs/current/query-path.html), the stages from connection to result
+- PostgreSQL docs: [Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html) and [EXPLAIN](https://www.postgresql.org/docs/current/sql-explain.html)
+- PostgreSQL docs: [Statistics Used by the Planner](https://www.postgresql.org/docs/current/planner-stats.html) and [pg_stats](https://www.postgresql.org/docs/current/view-pg-stats.html)
+- PostgreSQL docs: [Database Page Layout](https://www.postgresql.org/docs/current/storage-page-layout.html)
+- PostgreSQL docs: [Resource Consumption](https://www.postgresql.org/docs/current/runtime-config-resource.html), for `shared_buffers` and `work_mem`
+- PostgreSQL source: [the buffer manager README](https://github.com/postgres/postgres/blob/master/src/backend/storage/buffer/README), on buffer rings for big scans
+- PostgreSQL 18 [release notes](https://www.postgresql.org/docs/18/release-18.html): `BUFFERS` in `EXPLAIN ANALYZE` by default, and asynchronous I/O workers
+- node-postgres docs: [Data types](https://node-postgres.com/features/types) and [pg-cursor](https://node-postgres.com/apis/cursor)
