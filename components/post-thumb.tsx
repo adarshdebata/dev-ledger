@@ -643,6 +643,25 @@ const MOTIFS: Record<Motif, React.ReactNode> = {
       <path d="M91 46 L96 50 L91 54" strokeWidth="1.6" fill="none" strokeLinecap="round" strokeLinejoin="round" className="stroke-teal-soft" />
     </>
   ),
+  // One list of packages, two checks: one says clean, the other finds the flagged package.
+  audit: (
+    <>
+      <rect x="12" y="14" width="58" height="72" rx="6" strokeWidth="1.5" className="fill-card stroke-line-strong" />
+      {[30, 22, 34, 26, 30].map((w, i) => (
+        <g key={i}>
+          <rect x="20" y={25 + i * 11} width="6" height="4" rx="2" className={i === 3 ? "thumb-pulse fill-bad" : "fill-teal-soft"} />
+          <rect x="29" y={25 + i * 11} width={w} height="4" rx="2" className="fill-line-strong" />
+        </g>
+      ))}
+      <path d="M70 50 H82 V30 H96 M82 50 V70 H96" strokeWidth="1.4" fill="none" strokeDasharray="3 3" className="thumb-flow stroke-line-strong" />
+      <rect x="98" y="20" width="50" height="20" rx="10" strokeWidth="1.5" className="fill-ok/15 stroke-ok" />
+      <path d="M107 30 l3.5 3.5 l7 -7" strokeWidth="2" fill="none" strokeLinecap="round" strokeLinejoin="round" className="stroke-ok" />
+      <rect x="124" y="28.5" width="16" height="3" rx="1.5" className="fill-ok" />
+      <rect x="98" y="60" width="50" height="20" rx="10" strokeWidth="1.5" className="fill-bad/15 stroke-bad" />
+      <path d="M108 66.5 l7 7 m0 -7 l-7 7" strokeWidth="2" strokeLinecap="round" className="thumb-pulse stroke-bad" />
+      <rect x="124" y="68.5" width="16" height="3" rx="1.5" className="fill-bad" />
+    </>
+  ),
   // A project, its packages, and the one shared store they all link into.
   deps: (
     <>
