@@ -207,6 +207,7 @@ export const weeks: Week[] = [
       {
         day: 3,
         title: "The Database Crashed Mid-Write. Why Is Your Data Still There?",
+        slug: "database-crashed-mid-write",
         about:
           "What an INSERT really writes, and in what order: a page in memory, a record in the write-ahead log, a flush to disk at COMMIT. Then we kill Postgres in the middle of a write and watch it replay the log.",
       },

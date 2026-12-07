@@ -687,6 +687,14 @@ export const glossary = {
     term: "fsync",
     def: "A system call that makes the operating system push a file's data all the way onto the disk. Until it returns, a power cut can still lose what was written.",
   },
+  lsn: {
+    term: "LSN",
+    def: "Log sequence number: a position in the WAL, such as 0/275D7BA8. It only grows, so comparing two LSNs tells you which change came first, and subtracting them gives the bytes of log in between.",
+  },
+  "full-page-image": {
+    term: "Full-page image",
+    def: "A copy of a whole 8 KB page written into the WAL the first time the page changes after a checkpoint, so a page left half-written by a crash can be rebuilt.",
+  },
   "crash-recovery": {
     term: "Crash recovery",
     def: "What Postgres does when it starts after a crash: it replays the WAL from the last checkpoint, so every committed change comes back and unfinished ones don't count.",
