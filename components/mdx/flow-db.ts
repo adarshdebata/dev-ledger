@@ -631,3 +631,348 @@ export const LOCKS: FlowData = {
     },
   ],
 };
+
+/* ------------------------------------------------------------------ a primary and its replica */
+
+const OLD = "'Asha'";
+const NEW = "'Asha 1'";
+
+export const REPLICA: FlowData = {
+  title: "One save, two databases",
+  sub: "PostgreSQL 18.7 primary and streaming replica in Docker · node-postgres · reads sent to the replica",
+  logTitle: "What the app and the databases said",
+  actors: [
+    { id: "app", label: "Your app", sub: "writes to the primary, reads from the replica", icon: "server" },
+    { id: "primary", label: "Primary", sub: "takes every write", icon: "database" },
+    { id: "replica", label: "Replica", sub: "replays the primary's log", icon: "replica" },
+    { id: "you", label: "You", sub: "psql: reports, admin", icon: "terminal" },
+  ],
+  scenarios: [
+    {
+      id: "stale",
+      label: "Read right after a save",
+      intro:
+        "The app sends writes to the primary and reads to the replica, which takes load off the primary. A user changes their name, and the page reloads straight away.",
+      steps: [
+        {
+          title: "The save goes to the primary",
+          caption:
+            "The primary writes the change to its write-ahead log, flushes it at COMMIT and answers `UPDATE 1`. As far as the app knows, the save is done. The primary doesn't wait for the replica: replication is asynchronous by default.",
+          msgs: [
+            { from: "app", to: "primary", label: `UPDATE profiles SET name = ${NEW}` },
+            { from: "primary", to: "app", label: "UPDATE 1 · 5.3 ms" },
+          ],
+          badges: { primary: { text: `name = ${NEW}` }, replica: { text: `name = ${OLD}`, tone: "muted" } },
+          log: ["app → primary: UPDATE profiles SET name = $1 WHERE id = 1   [UPDATE 1]", "# median save (UPDATE + COMMIT): 5.3 ms"],
+        },
+        {
+          title: "The page reads from the replica, too soon",
+          caption:
+            "The page reloads and reads the profile from the replica. The replica hasn't replayed the change yet, so it answers with the name it has: the old one. Nothing failed, and no log anywhere says so.",
+          msgs: [
+            { from: "app", to: "replica", label: "SELECT name FROM profiles WHERE id = 1" },
+            { from: "replica", to: "app", label: OLD, tone: "bad" },
+          ],
+          badges: { primary: { text: `name = ${NEW}` }, replica: { text: `name = ${OLD}`, tone: "bad" }, app: { text: "shows the old name", tone: "bad" } },
+          log: [`app → replica: SELECT name FROM profiles WHERE id = 1  → ${OLD}`],
+        },
+        {
+          title: "The log arrives, and the replica replays it",
+          caption:
+            "The primary streams its log to the replica, which writes it to its own disk and replays it, the same way crash recovery does. Only then can a query on the replica see the new name: 3.6 ms after the save, this time.",
+          msgs: [
+            { from: "primary", to: "replica", label: "WAL: the UPDATE and its COMMIT" },
+            { from: "replica", to: "replica", label: "replay" },
+            { from: "replica", to: "app", label: NEW, tone: "ok" },
+          ],
+          badges: { primary: { text: `name = ${NEW}` }, replica: { text: `name = ${NEW}`, tone: "ok" } },
+          log: [`example: saved ${NEW}, replica said ${OLD}, new name visible after 3.6 ms (1 more reads)`],
+        },
+        {
+          title: "It happens almost every time",
+          caption:
+            "We saved 1,000 times and read each save back at once. 958 reads returned the old name, and the replica caught up a median of 4.2 ms later. That's one laptop with idle databases. Across a real network, or under load, the gap is wider.",
+          badges: { app: { text: "958 of 1,000 reads: old name", tone: "bad" } },
+          log: [
+            "reads that returned the OLD name: 958 of 1000",
+            "  among those, new name visible after: median 4.2 ms, max 21.3 ms",
+            "saves: 1000, rowCount always 1: true",
+            "median save (UPDATE + COMMIT): 5.3 ms",
+          ],
+          result: { ok: false, text: "958 of 1,000 reads showed the old name" },
+        },
+      ],
+    },
+    {
+      id: "report",
+      label: "A long report",
+      intro:
+        "You run a 40-second report on the replica: that's what replicas are often for. Meanwhile the primary does ordinary work: an UPDATE, and a VACUUM that cleans up the old row version it left behind.",
+      steps: [
+        {
+          title: "A report starts on the replica",
+          caption: "The report's query keeps seeing the database as it was when it started, until it ends. So the rows it might read must stay where they are.",
+          msgs: [{ from: "you", to: "replica", label: "a 40-second report" }],
+          badges: { replica: { text: "report running" }, you: { text: "report running" } },
+          log: ["you → replica: SELECT (SELECT count(*) FROM accounts) AS accounts, pg_sleep(40)"],
+        },
+        {
+          title: "VACUUM on the primary removes old row versions",
+          caption:
+            "The primary doesn't know about the report. Its VACUUM removes old row versions, and the log record for that reaches the replica. Replaying it would delete rows the report might still need, so replay stops and waits for the report.",
+          msgs: [{ from: "primary", to: "replica", label: "WAL: remove 5 old row versions", tone: "warn" }],
+          badges: { primary: { text: "VACUUM: 5 removed" }, replica: { text: "replay waiting for the report", tone: "warn" }, you: { text: "report running" } },
+          log: [
+            "replica: LOG:  recovery still waiting after 1030.149 ms: recovery conflict on snapshot",
+            "replica: DETAIL:  Conflicting process: 100.",
+            "# a second earlier, on the primary:",
+            "primary: VACUUM (VERBOSE) accounts → tuples: 5 removed, 2 remain, 0 are dead but not yet removable",
+          ],
+        },
+        {
+          title: "Everything behind it waits too",
+          caption:
+            "Replay is one stream, applied in order: nothing after the cleanup can be applied until it is. A user saves a new name on the primary, and every read from the replica returns the old one. The lag the primary reports grows in jumps, each time the replica checks in.",
+          msgs: [
+            { from: "app", to: "primary", label: "UPDATE profiles SET name = …" },
+            { from: "app", to: "replica", label: "SELECT name … (every 250 ms)" },
+            { from: "replica", to: "app", label: "the old name", tone: "bad" },
+          ],
+          badges: { replica: { text: "replay paused · 46 kB waiting", tone: "bad" }, app: { text: "old name, again and again", tone: "bad" }, you: { text: "report running" } },
+          log: [
+            " 4.1 s  replica still shows the old name · primary: replay_lag 347.698 ms, 46 kB not yet replayed",
+            "14.3 s  replica still shows the old name · primary: replay_lag 10.35 s, 46 kB not yet replayed",
+            "29.6 s  replica still shows the old name · primary: replay_lag 22.97 s · replica's last replayed commit 27.1 s ago",
+          ],
+        },
+        {
+          title: "After 30 seconds, Postgres cancels the report",
+          caption:
+            "`max_standby_streaming_delay`, 30 s by default, is how long replay will wait. Then the replica cancels the report, replays everything queued behind the cleanup, and the new name appears: 31.14 s after the save. The report fails with SQLSTATE 40001, the same code as a serialization failure.",
+          msgs: [
+            { from: "replica", to: "you", label: "ERROR: conflict with recovery", tone: "bad" },
+            { from: "replica", to: "app", label: "the new name", tone: "ok" },
+          ],
+          badges: { replica: { text: "caught up", tone: "ok" }, app: { text: "new name, 31.14 s late", tone: "warn" }, you: { text: "report cancelled at 32.7 s", tone: "bad" } },
+          log: [
+            "you! ERROR:  canceling statement due to conflict with recovery",
+            "     DETAIL:  User query might have needed to see row versions that must be removed.",
+            "replica: LOG:  recovery finished waiting after 31147.574 ms: recovery conflict on snapshot",
+            "34.2 s  replica: shows the new name (31.14 s after the save)",
+          ],
+          result: { ok: false, text: "31 s of old data, and a cancelled report" },
+        },
+        {
+          title: "The other choice: hot_standby_feedback",
+          caption:
+            "With `hot_standby_feedback = on`, the replica tells the primary the oldest row versions its queries still need, and VACUUM leaves them alone. Same test: the new name appeared 0.06 s after the save, and the report finished. The cost moves to the primary: dead rows it can't clean up while long reports run.",
+          msgs: [
+            { from: "replica", to: "primary", label: "feedback: xmin 290383" },
+            { from: "replica", to: "app", label: "the new name · 0.06 s", tone: "ok" },
+          ],
+          badges: { primary: { text: "VACUUM: 0 removed, 1 dead kept", tone: "warn" }, replica: { text: "kept up", tone: "ok" }, you: { text: "report finished: 40.4 s", tone: "ok" } },
+          log: [
+            "primary: tuples: 0 removed, 3 remain, 1 are dead but not yet removable",
+            "primary: pg_stat_replication.backend_xmin = 290383",
+            " 2.1 s  replica: shows the new name (0.06 s after the save)",
+            "40.8 s  report: finished normally after 40.4 s",
+          ],
+          result: { ok: true, text: "no stale reads; dead rows wait on the primary" },
+        },
+      ],
+    },
+    {
+      id: "sync",
+      label: "Synchronous commit",
+      intro:
+        "Make the primary wait for the replica before it confirms a COMMIT. `synchronous_standby_names = '*'` names the replica as synchronous; `synchronous_commit` says how far to wait.",
+      steps: [
+        {
+          title: "on: wait until the replica has the log on disk",
+          caption:
+            "Every save now waits for the replica to write and flush the log: a median of 9.5 ms, against 5.3 ms. But on disk isn't replayed, and 2 reads in 1,000 still returned the old name.",
+          msgs: [
+            { from: "app", to: "primary", label: "UPDATE … · synchronous_commit = on" },
+            { from: "replica", to: "primary", label: "flushed" },
+            { from: "primary", to: "app", label: "UPDATE 1 · 9.5 ms" },
+          ],
+          badges: { primary: { text: "waits for the replica's flush" }, replica: { text: "flushed; replay a moment later", tone: "warn" } },
+          log: ["reads that returned the OLD name: 2 of 1000", "median save (UPDATE + COMMIT): 9.5 ms", "synchronous_commit=on synchronous_standby_names='*'"],
+        },
+        {
+          title: "remote_apply: wait until the replica has replayed it",
+          caption:
+            "Now COMMIT returns only once the replica has applied the change, so the read that follows sees it: 0 stale reads in 1,000, for about 4 ms more per save on this laptop. Between data centres, every save also waits for a network round trip.",
+          msgs: [
+            { from: "replica", to: "primary", label: "applied" },
+            { from: "primary", to: "app", label: "UPDATE 1 · 9.3 ms" },
+            { from: "replica", to: "app", label: "the new name", tone: "ok" },
+          ],
+          badges: { primary: { text: "waits for the replica's replay" }, replica: { text: "applied before COMMIT returns", tone: "ok" } },
+          log: ["reads that returned the OLD name: 0 of 1000", "median save (UPDATE + COMMIT): 9.3 ms", "synchronous_commit=remote_apply synchronous_standby_names='*'"],
+          result: { ok: true, text: "0 of 1,000 stale reads" },
+        },
+        {
+          title: "The replica goes down. Every write stops",
+          caption:
+            "With one synchronous replica, and that replica gone, the primary can't confirm any COMMIT. The UPDATE waits on `SyncRep` for as long as the replica is away, and other sessions keep seeing the old name: the change isn't visible until the wait ends.",
+          msgs: [
+            { from: "app", to: "primary", label: "UPDATE profiles SET name = …", tone: "warn" },
+            { from: "primary", to: "replica", label: "WAL: nobody there", tone: "bad" },
+          ],
+          badges: { primary: { text: "waiting for a replica that's gone", tone: "bad" }, replica: { text: "stopped", tone: "bad" }, app: { text: "UPDATE hangs", tone: "bad" } },
+          log: [
+            "who: pid 931  active  IPC: SyncRep  waiting 9.4 s   UPDATE profiles SET name = 'Asha (replica down)' WHERE id = 1",
+            "another session: SELECT name FROM profiles WHERE id = 1  → 'Asha 1000' (the old name)",
+          ],
+        },
+        {
+          title: "Cancel it, and it was committed anyway",
+          caption:
+            "Cancelling only ends the wait. The transaction is already committed on the primary, just not on the replica, so the UPDATE returns with a warning, and the new name appears for everyone.",
+          msgs: [
+            { from: "you", to: "primary", label: "pg_cancel_backend(931)" },
+            { from: "primary", to: "app", label: "WARNING · UPDATE 1", tone: "warn" },
+          ],
+          badges: { primary: { text: "committed locally only", tone: "warn" }, replica: { text: "stopped", tone: "bad" }, app: { text: "UPDATE 1, with a warning", tone: "warn" } },
+          log: [
+            "WARNING:  canceling wait for synchronous replication due to user request",
+            "DETAIL:  The transaction has already committed locally, but might not have been replicated to the standby.",
+            "UPDATE 1",
+          ],
+          result: { ok: false, text: "one synchronous replica down: no writes" },
+        },
+      ],
+    },
+    {
+      id: "slot",
+      label: "A forgotten slot",
+      intro:
+        "A replication slot makes the primary keep its log until the replica has received it, so a replica that falls behind can always catch up. Then the replica is switched off, and nobody removes its slot.",
+      steps: [
+        {
+          title: "The replica reads through a slot",
+          caption: "While the replica is connected, the slot keeps up with it and holds nothing back. The primary's log folder is under `max_wal_size`, 1 GB.",
+          msgs: [{ from: "primary", to: "replica", label: "WAL, through slot replica_1" }],
+          badges: { primary: { text: "slot: active · 0 bytes held" }, replica: { text: "streaming", tone: "ok" } },
+          log: ["replica_1: active t · wal_status reserved · retained 0 bytes", "pg_wal on disk: 864.0M (54 segment files)"],
+        },
+        {
+          title: "The replica is switched off. The slot stays",
+          caption: "Nobody drops the slot, so the primary keeps every byte of log written from now on, in case the replica comes back.",
+          msgs: [{ from: "primary", to: "replica", label: "WAL: nobody reading", tone: "bad" }],
+          badges: { primary: { text: "slot: inactive", tone: "warn" }, replica: { text: "switched off", tone: "bad" } },
+          log: ["replica_1: active f · wal_status reserved · retained 0 bytes"],
+        },
+        {
+          title: "Two batch jobs later",
+          caption:
+            "A batch job writes 3 million rows, then runs again. The primary can't recycle any of the log, so `pg_wal` grows past `max_wal_size` and keeps growing: 3.6 GB after two runs. By default nothing limits it, until the disk is full.",
+          msgs: [{ from: "app", to: "primary", label: "batch job: 3,000,000 rows" }],
+          badges: { primary: { text: "pg_wal 3.6 GB and growing", tone: "bad" }, replica: { text: "switched off", tone: "bad" } },
+          log: [
+            "after job 1: replica_1: active f · wal_status extended · retained 1332 MB · pg_wal on disk: 1.3G (85 segment files)",
+            "after job 2: replica_1: active f · wal_status extended · retained 3651 MB · pg_wal on disk: 3.6G (233 segment files)",
+          ],
+        },
+        {
+          title: "A limit: max_slot_wal_keep_size",
+          caption:
+            "With `max_slot_wal_keep_size = 1GB`, the next checkpoint gives up on the slot: it's marked lost, the old log is deleted, and `pg_wal` drops back to 992 MB. The disk is safe. The replica isn't.",
+          msgs: [{ from: "you", to: "primary", label: "max_slot_wal_keep_size = 1GB · CHECKPOINT" }],
+          badges: { primary: { text: "slot lost · pg_wal 992 MB", tone: "warn" }, replica: { text: "switched off", tone: "bad" } },
+          log: [
+            "LOG:  invalidating obsolete replication slot \"replica_1\"",
+            "DETAIL:  The slot's restart_lsn 0/5E981A38 exceeds the limit by 2892490184 bytes.",
+            "replica_1: active f · wal_status lost",
+            "pg_wal on disk: 992.0M (62 segment files)",
+          ],
+        },
+        {
+          title: "The replica comes back, and can't catch up",
+          caption:
+            "The log it needs is gone, so it never will: the only way back is a fresh copy. But it starts, and it answers queries, with data from the moment it was switched off, nearly 9 minutes old here. Nothing in the app fails.",
+          msgs: [
+            { from: "replica", to: "primary", label: "stream from slot replica_1?", tone: "bad" },
+            { from: "app", to: "replica", label: "SELECT name …" },
+            { from: "replica", to: "app", label: "9 minutes old", tone: "bad" },
+          ],
+          badges: { primary: { text: "slot lost" }, replica: { text: "answering, 8 min 58 s behind", tone: "bad" } },
+          log: [
+            "FATAL:  could not start WAL streaming: ERROR:  can no longer access replication slot \"replica_1\"",
+            "DETAIL:  This replication slot has been invalidated due to \"wal_removed\".",
+            "LOG:  database system is ready to accept read-only connections",
+            "replica: now() - pg_last_xact_replay_timestamp() = 00:08:58.274998",
+          ],
+          result: { ok: false, text: "a replica that answers from 9 minutes ago" },
+        },
+      ],
+    },
+    {
+      id: "failover",
+      label: "Failover",
+      intro: "The primary dies and the replica takes over. With asynchronous replication, the question is what the replica hadn't received yet.",
+      steps: [
+        {
+          title: "The network between them breaks",
+          caption: "Nothing tells the app. Both databases are up, and both have the same one row.",
+          msgs: [{ from: "primary", to: "replica", label: "WAL", tone: "bad" }],
+          badges: { primary: { text: "1 row" }, replica: { text: "1 row · cut off", tone: "warn" } },
+          log: ["both: SELECT id, name FROM profiles  → 1 | Asha Rao"],
+        },
+        {
+          title: "Two people sign up",
+          caption:
+            "The primary commits both rows, and the app tells both users they're registered. The primary still lists the replica as streaming, and its sent position is up to date. Only the replayed position shows that nothing arrived.",
+          msgs: [
+            { from: "app", to: "primary", label: "INSERT (2, 'Ravi'), (3, 'Meera')" },
+            { from: "primary", to: "app", label: "INSERT 0 2", tone: "ok" },
+          ],
+          badges: { primary: { text: "3 rows" }, replica: { text: "1 row · cut off", tone: "warn" }, app: { text: "2 sign-ups confirmed", tone: "ok" } },
+          log: ["pg_stat_replication: state streaming · sent_lsn 1/A8000680 · replay_lsn 1/A8000450 · primary at 1/A8000680"],
+        },
+        {
+          title: "The primary dies, and the replica is promoted",
+          caption:
+            "`pg_promote()` ends recovery. The replica replays what it has, starts a new timeline and accepts writes. It's the primary now, and the app's writes go to it.",
+          msgs: [
+            { from: "you", to: "replica", label: "SELECT pg_promote()" },
+            { from: "replica", to: "you", label: "t", tone: "ok" },
+          ],
+          badges: { primary: { text: "down", tone: "bad" }, replica: { text: "new primary · timeline 2", tone: "ok" } },
+          log: [
+            "LOG:  redo done at 1/A8000418",
+            "LOG:  last completed transaction was at log time 2026-12-07 04:40:52.792143+00",
+            "LOG:  selected new timeline ID: 2",
+            "LOG:  database system is ready to accept connections",
+          ],
+        },
+        {
+          title: "The two sign-ups are gone",
+          caption: "They were committed, and confirmed to the users, on a primary that never got them to the replica. The new primary has never heard of Ravi or Meera.",
+          msgs: [
+            { from: "app", to: "replica", label: "SELECT id, name FROM profiles" },
+            { from: "replica", to: "app", label: "1 row", tone: "bad" },
+          ],
+          badges: { primary: { text: "down", tone: "bad" }, replica: { text: "1 row", tone: "bad" }, app: { text: "2 sign-ups lost", tone: "bad" } },
+          log: ["new primary: SELECT id, name FROM profiles  → 1 | Asha Rao   (1 row)"],
+        },
+        {
+          title: "The old primary comes back as a primary",
+          caption:
+            "Restarted, it recovers from its own log and accepts writes again, on the old timeline, with Ravi and Meera. Two primaries with different data, and each took its own row 4. This is split brain: the old primary must be stopped from coming back as one.",
+          msgs: [
+            { from: "app", to: "primary", label: "INSERT (4, …) → INSERT 0 1", tone: "warn" },
+            { from: "app", to: "replica", label: "INSERT (4, …) → INSERT 0 1", tone: "warn" },
+          ],
+          badges: { primary: { text: "timeline 1: rows 1, 2, 3, 4", tone: "bad" }, replica: { text: "timeline 2: rows 1, 4", tone: "bad" } },
+          log: [
+            "pg-lab: timeline 1  rows: 1=Asha Rao, 2=Ravi, 3=Meera, 4=Kiran (old primary)",
+            "pg-replica: timeline 2  rows: 1=Asha Rao, 4=Kiran (new primary)",
+          ],
+          result: { ok: false, text: "two lost sign-ups, then two primaries" },
+        },
+      ],
+    },
+  ],
+};
