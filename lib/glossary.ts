@@ -607,6 +607,174 @@ export const glossary = {
     term: "Restart policy",
     def: "What Docker does when a container's process exits: no, on-failure, always or unless-stopped. Handy for recovery, and good at hiding a crash loop.",
   },
+  "backend-process": {
+    term: "Backend process",
+    def: "The process Postgres starts for each client connection. It parses, plans and runs every query that arrives on that connection, and ends when the connection closes.",
+  },
+  "query-planner": {
+    term: "Query planner",
+    def: "The part of the database that decides how to run a query: which table to read, whether to use an index, how to join. It picks the plan it estimates will be cheapest.",
+  },
+  "execution-plan": {
+    term: "Execution plan",
+    def: "The planner's recipe for one query: a tree of steps such as Seq Scan, Index Scan, Sort and Hash Join. EXPLAIN prints it.",
+  },
+  "explain-analyze": {
+    term: "EXPLAIN ANALYZE",
+    def: "Runs a query for real and prints its plan, with the actual rows, time and pages of each step next to the planner's guesses.",
+  },
+  "seq-scan": {
+    term: "Sequential scan",
+    def: "Reading a table from its first page to its last and checking every row. Fine for small tables or for most of the rows; slow for finding a few rows in a big table.",
+  },
+  "db-page": {
+    term: "Page",
+    def: "The block a database reads and writes: 8 KB in Postgres. A table is a file of pages with many rows in each, and to read one row Postgres reads its whole page.",
+  },
+  "shared-buffers": {
+    term: "Shared buffers",
+    def: "Postgres's own memory cache of pages, 128 MB by default. A page found there is a hit; one it has to ask the operating system for is a read.",
+  },
+  "table-statistics": {
+    term: "Statistics",
+    def: "Small summaries the database keeps about each table: about how many rows, the most common values, how values spread out. ANALYZE refreshes them, and the planner's guesses come from them.",
+  },
+  "work-mem": {
+    term: "work_mem",
+    def: "How much memory one sort or hash step may use before it spills to temporary files on disk. 4 MB by default in Postgres.",
+  },
+  "db-index": {
+    term: "Index",
+    def: "A separate, sorted structure that points at rows in a table, so the database can find rows by a value without reading the whole table.",
+  },
+  "b-tree": {
+    term: "B-tree",
+    def: "The default kind of index: a short, wide tree of pages kept in sorted order. Finding any key means reading one page per level, usually three or four.",
+  },
+  "index-scan": {
+    term: "Index scan",
+    def: "Finding rows through an index: walk down the tree to the matching keys, then fetch each matching row from the table.",
+  },
+  "index-only-scan": {
+    term: "Index-only scan",
+    def: "Answering a query from the index alone, without visiting the table, because every column the query needs is stored in the index.",
+  },
+  "bitmap-scan": {
+    term: "Bitmap scan",
+    def: "Collect the locations of all matching rows from the index first, sort them by page, then read each table page once. Used when an index finds a lot of rows.",
+  },
+  selectivity: {
+    term: "Selectivity",
+    def: "The share of rows a condition matches. A condition that matches few rows is selective and an index helps; one that matches most rows isn't, and reading the whole table is cheaper.",
+  },
+  "composite-index": {
+    term: "Composite index",
+    def: "One index on several columns, sorted by the first column, then by the second, and so on. It helps queries that filter on its first columns.",
+  },
+  "keyset-pagination": {
+    term: "Keyset pagination",
+    def: "Paging by where the last page ended (WHERE id < the last id you showed) instead of OFFSET, so every page starts with an index lookup instead of skipping rows. Also called cursor pagination.",
+  },
+  wal: {
+    term: "WAL",
+    def: "Write-ahead log: a file where Postgres records every change before it changes the data itself. At COMMIT it's forced to disk, so after a crash the changes can be replayed.",
+  },
+  checkpoint: {
+    term: "Checkpoint",
+    def: "The moment Postgres writes every changed page from memory into the data files. After a crash, only the WAL written since the last checkpoint needs replaying.",
+  },
+  fsync: {
+    term: "fsync",
+    def: "A system call that makes the operating system push a file's data all the way onto the disk. Until it returns, a power cut can still lose what was written.",
+  },
+  "crash-recovery": {
+    term: "Crash recovery",
+    def: "What Postgres does when it starts after a crash: it replays the WAL from the last checkpoint, so every committed change comes back and unfinished ones don't count.",
+  },
+  mvcc: {
+    term: "MVCC",
+    def: "Multi-version concurrency control. An UPDATE writes a new version of the row and keeps the old one for a while, so readers see a consistent picture without waiting for writers.",
+  },
+  vacuum: {
+    term: "VACUUM",
+    def: "Postgres's clean-up: it finds row versions no transaction can see any more and marks their space for reuse. Autovacuum runs it in the background.",
+  },
+  transaction: {
+    term: "Transaction",
+    def: "A group of statements that succeed or fail as one unit: either all of their changes are saved at COMMIT, or none of them are.",
+  },
+  acid: {
+    term: "ACID",
+    def: "Four promises a transaction makes: atomicity (all or nothing), consistency (rules are kept), isolation (transactions don't trip over each other) and durability (committed means saved).",
+  },
+  "isolation-level": {
+    term: "Isolation level",
+    def: "How much a transaction is shielded from others running at the same time: Read Committed (Postgres's default), Repeatable Read or Serializable.",
+  },
+  "db-snapshot": {
+    term: "Snapshot",
+    def: "The set of committed changes a query can see. Anything committed after the snapshot was taken stays invisible to it.",
+  },
+  "lost-update": {
+    term: "Lost update",
+    def: "Two transactions read the same value, each changes it in the app and writes it back, and the second write silently replaces the first.",
+  },
+  "row-lock": {
+    term: "Row lock",
+    def: "A lock that UPDATE, DELETE and SELECT … FOR UPDATE take on the rows they touch. Anyone else who wants to change those rows waits until the transaction ends.",
+  },
+  "select-for-update": {
+    term: "SELECT … FOR UPDATE",
+    def: "A read that also locks the rows it returns, so nobody else can change or lock them until your transaction ends.",
+  },
+  "lock-queue": {
+    term: "Lock queue",
+    def: "The line of sessions waiting for a lock. A request waiting in line also blocks the requests behind it that need a conflicting lock.",
+  },
+  deadlock: {
+    term: "Deadlock",
+    def: "Two transactions each holding a lock the other one needs, so neither can go on. Postgres notices after about a second and cancels one of them.",
+  },
+  "idle-in-transaction": {
+    term: "Idle in transaction",
+    def: "A connection that started a transaction and then stopped sending queries, still holding every lock it took.",
+  },
+  "connection-pool": {
+    term: "Connection pool",
+    def: "A set of open database connections an app keeps and reuses: each request borrows one, runs its queries and gives it back.",
+  },
+  "max-connections": {
+    term: "max_connections",
+    def: "The most client connections Postgres accepts at once: 100 by default. Each one is a separate process with its own memory.",
+  },
+  "pool-exhaustion": {
+    term: "Pool exhaustion",
+    def: "Every connection in the pool is borrowed, so new requests wait in line and then time out, even while the database itself is mostly idle.",
+  },
+  "n-plus-one": {
+    term: "N+1 queries",
+    def: "One query to load a list, then one more query for each item in it. Each one is fast; together they add up to hundreds of round trips.",
+  },
+  replication: {
+    term: "Replication",
+    def: "Keeping a copy of a database up to date on another server. In Postgres, the primary streams its WAL and the replica replays it.",
+  },
+  "read-replica": {
+    term: "Read replica",
+    def: "A copy of the database that answers read queries. It's always a little behind the primary: milliseconds when all is well, much more when it isn't.",
+  },
+  "replication-lag": {
+    term: "Replication lag",
+    def: "How far a replica is behind its primary: changes already committed on the primary that the replica hasn't replayed yet.",
+  },
+  "read-your-writes": {
+    term: "Read-your-writes",
+    def: "The promise that once you've saved something, your next read shows it. Reading from a replica that's behind breaks it.",
+  },
+  failover: {
+    term: "Failover",
+    def: "Making a replica the new primary when the primary fails. With asynchronous replication, commits it hadn't received yet are lost.",
+  },
 } as const;
 
 export type GlossaryId = keyof typeof glossary;
