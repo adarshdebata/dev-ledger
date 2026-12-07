@@ -552,7 +552,7 @@ export const POOL: StackData = {
       steps: [
         {
           title: "N+1: one query, then one per order",
-          caption: "Fetch 50 orders, then loop over them and fetch each customer. Every query is a round trip to Postgres, and the page holds a connection for all of them.",
+          caption: "Fetch 50 orders, then loop over them and fetch each customer. Every query is a round trip to Postgres, and borrows a connection from the pool.",
           rows: [
             { label: "SELECT 50 orders", badge: { text: "1 query" }, tone: "muted" },
             { label: "SELECT name FROM customers WHERE id = $1", detail: "once per order, in a loop", badge: { text: "50 queries", tone: "bad" }, tone: "bad" },
@@ -570,7 +570,7 @@ export const POOL: StackData = {
         },
         {
           title: "100 pages at once",
-          caption: "With many users, the cost isn't only latency: N+1 holds a pool connection 18 times longer per page, so everyone else waits for connections.",
+          caption: "With many users, the cost isn't only latency: N+1 keeps the pool busy 18 times longer per page, so everyone else waits for connections.",
           rows: [
             { label: "N+1", size: 12024, sizeLabel: "12,024 ms", tone: "bad" },
             { label: "JOIN", size: 520, sizeLabel: "520 ms", tone: "teal" },
