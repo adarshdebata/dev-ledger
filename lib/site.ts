@@ -214,6 +214,7 @@ export const weeks: Week[] = [
       {
         day: 4,
         title: "Two Requests Updated the Same Row. Which One Won?",
+        slug: "two-requests-same-row",
         about:
           "Transactions and ACID with a real balance update: how two requests that read before they write lose money, what each isolation level lets a transaction see, and the fixes that actually hold.",
       },
